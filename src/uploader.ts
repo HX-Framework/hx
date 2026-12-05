@@ -13,6 +13,7 @@ import type { Family } from "./sources.js";
 import type { HxCcdGroupMirrorBlob } from "./mirror-types.js";
 import type { SyncBlockerDetails, SyncBlockerDestination } from "./state.js";
 import {
+  FetchTimeoutError,
   GATEWAY_BATCH_TIMEOUT_MS,
   GATEWAY_TIMEOUT_MS,
   assertSecureFetchUrl,
@@ -165,6 +166,11 @@ export function vaultBlockerFromDestinations(destinations: unknown): SyncBlocker
 
 export async function throwHttp(res: Response, label: string): Promise<never> {
   const txt = await res.text().catch(() => "");
+  throw httpError(res.status, txt, label);
+}
+
+/** The HxHttpError for a non-2xx answer whose body was already read. */
+function httpError(status: number, txt: string, label: string): HxHttpError {
   let blocker: SyncBlockerDetails | undefined;
   try {
     const body = JSON.parse(txt) as { error?: unknown; vaultOrgId?: unknown; destinations?: unknown };
@@ -194,11 +200,7 @@ export async function throwHttp(res: Response, label: string): Promise<never> {
     // Old gateways and storage services may return text/HTML. Keep the bounded
     // legacy message and simply omit structured diagnostics.
   }
-  throw new HxHttpError(
-    res.status,
-    `${label} failed: ${res.status} ${txt.slice(0, 200)}`,
-    blocker,
-  );
+  return new HxHttpError(status, `${label} failed: ${status} ${txt.slice(0, 200)}`, blocker);
 }
 
 function authHeaders(cfg: HxConfig): Record<string, string> {
@@ -329,16 +331,127 @@ export async function commitChunk(
       ? dropNulls(args.meta as unknown as Record<string, unknown>)
       : undefined,
   };
-  return withDeadline("commit", GATEWAY_TIMEOUT_MS, async (signal) => {
-    const res = await fetch(`${cfg.gatewayBaseUrl}/sessions/commit`, {
+  return commitByKey(cfg, "commit", "/sessions/commit", body);
+}
+
+// ── A commit that outlives one request ──────────────────────────────────────
+//
+// A commit can wait on the gateway for a long time: on the let.ai gateway it
+// waits on the HX Fortress twice, through the connection the HX Fortress holds
+// open to it, and on a bad day that was about 90 s of silence. A network that
+// closes a request silent for 60 s (a VPN), or this client's own 60 s deadline,
+// then ended the request while the commit ran on, and the chunk was uploaded
+// again. So every commit carries a key (`commitKey`). A gateway that knows keys
+// answers within about 20 s: the commit's own answer when it ended by then,
+// else 202 with `x-hx-commit: pending`, and the commit runs on there. The
+// answer is then asked for by the key (POST /sessions/commit/status), each ask
+// also answered within about 20 s, until it comes. One key is one commit:
+// asking again never commits the chunk twice. An older gateway ignores the key
+// and answers when the commit ends, as before.
+
+/** The header that marks a gateway's answer about a commit asked for by its key. */
+export const COMMIT_HEADER = "x-hx-commit";
+
+export interface CommitFollowTiming {
+  /** How long a commit the gateway still runs is asked about before it counts
+   *  as failed: far past the longest commit the gateway runs (about 3 minutes). */
+  followMs: number;
+  /** Asks come at most this often: the gateway holds each ask, so a quick
+   *  "pending" means something answers in its place. */
+  askSpacingMs: number;
+  /** The wait before asking again after an ask that failed, doubled up to the cap. */
+  retryMinMs: number;
+  retryMaxMs: number;
+  /** The deadline of one ask: past it, an ask that is still silent was lost on
+   *  the way (a NAT that forgot the connection), and the next ask goes out. */
+  askDeadlineMs: number;
+}
+
+const COMMIT_FOLLOW: CommitFollowTiming = {
+  followMs: 5 * 60_000,
+  askSpacingMs: 1_000,
+  retryMinMs: 1_000,
+  retryMaxMs: 10_000,
+  askDeadlineMs: GATEWAY_TIMEOUT_MS,
+};
+let commitFollow: CommitFollowTiming = COMMIT_FOLLOW;
+
+/** Test seam: shorter clocks for following a commit. Null puts them back. */
+export function setCommitFollowTimingForTests(timing: Partial<CommitFollowTiming> | null): void {
+  commitFollow = timing ? { ...COMMIT_FOLLOW, ...timing } : COMMIT_FOLLOW;
+}
+
+interface GatewayAnswer {
+  status: number;
+  /** The `x-hx-commit` header, or null when the answer does not carry it. */
+  mark: string | null;
+  text: string;
+}
+
+/** One POST to the gateway under a deadline, its body read whole. */
+async function postGateway(
+  cfg: HxConfig,
+  label: string,
+  path: string,
+  body: unknown,
+  timeoutMs = GATEWAY_TIMEOUT_MS,
+): Promise<GatewayAnswer> {
+  return withDeadline(label, timeoutMs, async (signal) => {
+    const res = await fetch(`${cfg.gatewayBaseUrl}${path}`, {
       method: "POST",
       headers: authHeaders(cfg),
       body: JSON.stringify(body),
       signal,
     });
-    if (!res.ok) await throwHttp(res, "commit");
-    return (await res.json()) as { ok: true; totalBytes: number; componentCount: number };
+    return { status: res.status, mark: res.headers.get(COMMIT_HEADER), text: await res.text() };
   });
+}
+
+/** A commit's answer as the caller reads it: the body of a 2xx, else its HxHttpError. */
+function commitResult<T>(answer: GatewayAnswer, label: string): T {
+  if (answer.status < 200 || answer.status >= 300) throw httpError(answer.status, answer.text, label);
+  return JSON.parse(answer.text) as T;
+}
+
+const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * POST a commit under a key of its own, and follow it when the gateway answers
+ * that it runs on: ask by the key until the gateway gives the commit's answer
+ * (`x-hx-commit: answer`), says it knows no such commit (`unknown`, 404) or
+ * that it was lost (`lost`, 503). An ask that is cut, that stays silent past
+ * its deadline, or whose answer is not marked (a proxy's page, a busy
+ * gateway's 503) is asked again. The start is never sent again: a start whose
+ * answer is lost fails the commit, as before, and the chunk is uploaded again.
+ */
+async function commitByKey<T>(cfg: HxConfig, label: string, path: string, body: Record<string, unknown>): Promise<T> {
+  const commitKey = crypto.randomUUID();
+  const first = await postGateway(cfg, label, path, { ...body, commitKey });
+  if (first.status !== 202 || first.mark !== "pending") return commitResult<T>(first, label);
+  const timing = commitFollow;
+  const deadline = Date.now() + timing.followMs;
+  let retry = timing.retryMinMs;
+  for (;;) {
+    const askedAt = Date.now();
+    let asked: GatewayAnswer | null = null;
+    try {
+      asked = await postGateway(cfg, label, "/sessions/commit/status", { commitKey }, timing.askDeadlineMs);
+    } catch {
+      // Cut, or silent past its deadline: asked again below.
+    }
+    if (asked?.mark && asked.mark !== "pending") return commitResult<T>(asked, label);
+    let wait: number;
+    if (asked?.mark === "pending") {
+      retry = timing.retryMinMs;
+      wait = Math.max(0, timing.askSpacingMs - (Date.now() - askedAt));
+    } else {
+      // No answer, or one that is not the gateway's about this commit.
+      wait = retry;
+      retry = Math.min(retry * 2, timing.retryMaxMs);
+    }
+    if (Date.now() + wait >= deadline) throw new FetchTimeoutError(label, timing.followMs);
+    await sleep(wait);
+  }
 }
 
 /** One session in a reattribute batch: the re-detected slug when the client
@@ -482,16 +595,7 @@ export async function commitAgentChunk(
       ? dropNulls(args.meta as unknown as Record<string, unknown>)
       : undefined,
   };
-  return withDeadline("agent-commit", GATEWAY_TIMEOUT_MS, async (signal) => {
-    const res = await fetch(`${cfg.gatewayBaseUrl}/sessions/agent-commit`, {
-      method: "POST",
-      headers: authHeaders(cfg),
-      body: JSON.stringify(body),
-      signal,
-    });
-    if (!res.ok) await throwHttp(res, "agent-commit");
-    return (await res.json()) as { ok: true; totalBytes: number; componentCount: number };
-  });
+  return commitByKey(cfg, "agent-commit", "/sessions/agent-commit", body);
 }
 
 /** Workflow-run sidecar: persisted script + journal.jsonl, whole-file,
