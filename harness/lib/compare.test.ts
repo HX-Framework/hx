@@ -3,7 +3,15 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { compareRuns, loadRun, readsScopedCcdStore, sendsSideSessions, withoutSideSessions } from "./compare.js";
+import {
+  compareRuns,
+  loadRun,
+  readsScopedCcdStore,
+  sendsSideSessions,
+  withoutCommitKey,
+  withoutSideSessions,
+} from "./compare.js";
+import type { RecordedRequest } from "../gateway/gateway.js";
 import type { RunMeta, Scenario } from "./types.js";
 
 // Both runs of a scenario generate their homes from one fixture clock
@@ -134,5 +142,30 @@ describe("side sessions in the fixture", () => {
     const older = withoutSideSessions({ groupingEnabled: true, groups: [g], unreadIds: [], archivedIds: ["x", "s"] });
     expect(older.groups[0]).toEqual({ id: "g", name: "G", subtitle: null, sectionName: null, collapsed: false, sessionIds: ["m", "x"] });
     expect(older.archivedIds).toEqual(["x"]);
+  });
+});
+
+describe("withoutCommitKey", () => {
+  const recorded = (path: string, body: Record<string, unknown>): RecordedRequest =>
+    ({ method: "POST", path, query: "", headers: {}, body, bodyBytes: Buffer.byteLength(JSON.stringify(body)), status: 200 }) as RecordedRequest;
+
+  it("leaves a commit's key and its bytes out, wherever the key sits in the body", () => {
+    const plain = { family: "claude-cli", sessionId: "s1", chunkId: "c1", vaultOrgId: null, meta: { eventCount: 1 } };
+    const chosen = "the-commit-of-this-test";
+    for (const body of [{ ...plain, commitKey: chosen }, { commitKey: chosen, ...plain }]) {
+      const out = withoutCommitKey(recorded("/sessions/commit", body));
+      expect(out.body).toEqual(plain);
+      expect(out.bodyBytes).toBe(Buffer.byteLength(JSON.stringify(plain)));
+    }
+    const lane = withoutCommitKey(recorded("/sessions/agent-commit", { ...plain, agentId: "a1", commitKey: chosen }));
+    expect(lane.body).toEqual({ ...plain, agentId: "a1" });
+  });
+
+  it("leaves every other request as it was recorded", () => {
+    const body = { family: "claude-cli", sessionId: "s1", commitKey: "k" };
+    const other = recorded("/sessions/append-url", body);
+    expect(withoutCommitKey(other)).toEqual({ body, bodyBytes: other.bodyBytes });
+    const unkeyed = recorded("/sessions/commit", { family: "claude-cli" });
+    expect(withoutCommitKey(unkeyed)).toEqual({ body: { family: "claude-cli" }, bodyBytes: unkeyed.bodyBytes });
   });
 });
