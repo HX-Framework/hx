@@ -337,17 +337,17 @@ export async function commitChunk(
 // ── A commit that outlives one request ──────────────────────────────────────
 //
 // A commit can wait on the gateway for a long time: on the let.ai gateway it
-// waits on the HX Fortress twice, through the Fortress's own connection, and
-// on a bad day that was about 90 s of silence. A network that closes a request
-// silent for 60 s (a VPN), or this client's own 60 s deadline, then ended the
-// request while the commit ran on, and the chunk was uploaded again. So every
-// commit carries a key (`commitKey`). A gateway that knows keys answers within
-// about 20 s: the commit's own answer when it ended by then, else 202 with
-// `x-hx-commit: pending`, and the commit runs on there. The answer is then
-// asked for by the key (POST /sessions/commit/status), each ask also answered
-// within about 20 s, until it comes. One key is one commit: asking again never
-// commits the chunk twice. An older gateway ignores the key and answers when
-// the commit ends, as before.
+// waits on the HX Fortress twice, through the connection the HX Fortress holds
+// open to it, and on a bad day that was about 90 s of silence. A network that
+// closes a request silent for 60 s (a VPN), or this client's own 60 s deadline,
+// then ended the request while the commit ran on, and the chunk was uploaded
+// again. So every commit carries a key (`commitKey`). A gateway that knows keys
+// answers within about 20 s: the commit's own answer when it ended by then,
+// else 202 with `x-hx-commit: pending`, and the commit runs on there. The
+// answer is then asked for by the key (POST /sessions/commit/status), each ask
+// also answered within about 20 s, until it comes. One key is one commit:
+// asking again never commits the chunk twice. An older gateway ignores the key
+// and answers when the commit ends, as before.
 
 /** The header that marks a gateway's answer about a commit asked for by its key. */
 export const COMMIT_HEADER = "x-hx-commit";
