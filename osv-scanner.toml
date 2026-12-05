@@ -16,3 +16,12 @@
 id = "GHSA-g3hv-75wg-m249"
 ignoreUntil = 2026-12-07T00:00:00Z
 reason = "Not reachable: the pattern amplification is in firstPhasePreProcess(), which minimatch runs only with optimizationLevel >= 2. The default is 1, and eslint, @eslint/config-array and @typescript-eslint/typescript-estree never set it. minimatch only matches the repository's own lint globs at lint time, and hx ships no production dependencies. Drop this entry once eslint and typescript-eslint accept minimatch 11."
+
+# minimatch 10.2.5 again, for a second advisory: minimatch.escape() leaves a
+# leading `!` or `#`, a backslash inside a brace group, and braces in
+# windowsPathsNoEscape mode unescaped. It covers >= 7.4.0, <= 11.0.7 and is
+# fixed in 11.0.8, which eslint 10 and typescript-eslint 8 do not accept.
+[[IgnoredVulns]]
+id = "GHSA-c859-jr93-m5j4"
+ignoreUntil = 2027-01-05T00:00:00Z
+reason = "Not reachable: the flaw is in minimatch.escape(), which eslint, @eslint/config-array and @typescript-eslint/typescript-estree never call. minimatch only matches the repository's own lint globs at lint time, and hx ships no production dependencies. Drop this entry once eslint and typescript-eslint accept minimatch 11."
