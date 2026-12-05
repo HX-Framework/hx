@@ -292,6 +292,29 @@ except to the hosts `NO_PROXY` names. hx gets this from Bun's fetch; hx2
 reads the same variables (from 78.1.0) and asks the proxy for a tunnel
 (`CONNECT`) for an https URL.
 
+### Code checkpoints (hx2, from 78.2.0)
+
+A gateway can ask for a session's code beside its transcript: its answer to a
+commit or to a verify says `codeWanted` for that session (let.ai asks for a
+session its owner attached to a goal, so a fork of the session elsewhere
+starts from the same code). Only then does hx2 read the session's repository,
+at most every 30 s per session, and send `POST /api/sessions/code` when the
+repository's state changed since the last one it sent:
+
+- a git bundle of the commits no remote of the repository has, which stands
+  on the newest commits the remotes had (its prerequisites), and
+- one commit of the working tree on HEAD: tracked changes and the untracked
+  files git does not ignore. Never an ignored file.
+
+Nothing in the checkout moves. Every git command runs with
+`GIT_OPTIONAL_LOCKS=0`; the working tree's commit is made with a copy of the
+index and an object folder of its own (`GIT_INDEX_FILE`,
+`GIT_OBJECT_DIRECTORY`, the checkout's objects as an alternate), so neither
+the checkout's index nor its object store is written, and the bundle is made
+in a scratch bare repository under `~/.let/hx/code-tmp/`, removed after. A
+bundle over 8 MB, or changed files over 64 MB, is sent as its facts and its
+size, with no code. A gateway that never asks never receives one.
+
 ### Progress watchdog
 
 The daemon also watches itself: if an upload pass has been running for longer

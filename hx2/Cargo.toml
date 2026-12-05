@@ -1,6 +1,6 @@
 [package]
 name = "hx2"
-version = "78.1.0"
+version = "78.2.0"
 edition = "2021"
 rust-version = "1.80"
 publish = false

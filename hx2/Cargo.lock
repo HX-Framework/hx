@@ -306,7 +306,7 @@ dependencies = [
 
 [[package]]
 name = "hx2"
-version = "78.1.0"
+version = "78.2.0"
 dependencies = [
  "brotli-decompressor",
  "chrono",
