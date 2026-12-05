@@ -347,7 +347,7 @@ a reference from before these versions sends none, so:
 
 | What a server, a person or the UI can see | Rule |
 | --- | --- |
-| A commit's body and size | `/sessions/commit` and `/sessions/agent-commit` are compared without `commitKey`, and their size without the key's bytes (`withoutCommitKey`). The fake gateway answers every commit at once, so no run asks by a key; the following is tested in hx2's `net.rs` and in hx's `src/commit-by-key.test.ts` |
+| A commit's body and size | `/sessions/commit` and `/sessions/agent-commit` are compared without `commitKey`, and their size and `content-length` header without the key's bytes (`withoutCommitKey`). The fake gateway answers every commit at once, so no run asks by a key; the following is tested in hx2's `net.rs` and in hx's `src/commit-by-key.test.ts` |
 
 ### Goldens
 
