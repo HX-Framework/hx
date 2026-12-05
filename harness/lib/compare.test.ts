@@ -146,8 +146,11 @@ describe("side sessions in the fixture", () => {
 });
 
 describe("withoutCommitKey", () => {
-  const recorded = (path: string, body: Record<string, unknown>): RecordedRequest =>
-    ({ method: "POST", path, query: "", headers: {}, body, bodyBytes: Buffer.byteLength(JSON.stringify(body)), status: 200 }) as RecordedRequest;
+  const recorded = (path: string, body: Record<string, unknown>): RecordedRequest => {
+    const bodyBytes = Buffer.byteLength(JSON.stringify(body));
+    const headers = { "content-type": "application/json", "content-length": String(bodyBytes) };
+    return { seq: 0, tMs: 0, label: "watch1", method: "POST", path, query: "", headers, body, bodyBytes, status: 200 };
+  };
 
   it("leaves a commit's key and its bytes out, wherever the key sits in the body", () => {
     const plain = { family: "claude-cli", sessionId: "s1", chunkId: "c1", vaultOrgId: null, meta: { eventCount: 1 } };
@@ -156,6 +159,7 @@ describe("withoutCommitKey", () => {
       const out = withoutCommitKey(recorded("/sessions/commit", body));
       expect(out.body).toEqual(plain);
       expect(out.bodyBytes).toBe(Buffer.byteLength(JSON.stringify(plain)));
+      expect(out.headers).toEqual({ "content-type": "application/json", "content-length": String(Buffer.byteLength(JSON.stringify(plain))) });
     }
     const lane = withoutCommitKey(recorded("/sessions/agent-commit", { ...plain, agentId: "a1", commitKey: chosen }));
     expect(lane.body).toEqual({ ...plain, agentId: "a1" });
@@ -164,8 +168,16 @@ describe("withoutCommitKey", () => {
   it("leaves every other request as it was recorded", () => {
     const body = { family: "claude-cli", sessionId: "s1", commitKey: "k" };
     const other = recorded("/sessions/append-url", body);
-    expect(withoutCommitKey(other)).toEqual({ body, bodyBytes: other.bodyBytes });
+    expect(withoutCommitKey(other)).toEqual({ body, bodyBytes: other.bodyBytes, headers: other.headers });
     const unkeyed = recorded("/sessions/commit", { family: "claude-cli" });
-    expect(withoutCommitKey(unkeyed)).toEqual({ body: { family: "claude-cli" }, bodyBytes: unkeyed.bodyBytes });
+    expect(withoutCommitKey(unkeyed)).toEqual({ body: { family: "claude-cli" }, bodyBytes: unkeyed.bodyBytes, headers: unkeyed.headers });
+  });
+
+  it("leaves a content-length it cannot read as it was recorded", () => {
+    const keyed = { family: "claude-cli", commitKey: "the-commit-of-this-test" };
+    const missing = { ...recorded("/sessions/commit", keyed), headers: { "content-type": "application/json" } };
+    expect(withoutCommitKey(missing).headers).toEqual({ "content-type": "application/json" });
+    const odd = { ...recorded("/sessions/commit", keyed), headers: { "content-length": "" } };
+    expect(withoutCommitKey(odd).headers).toEqual({ "content-length": "" });
   });
 });

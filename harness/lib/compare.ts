@@ -614,21 +614,26 @@ const KEYED_COMMIT_PATHS = new Set(["/sessions/commit", "/sessions/agent-commit"
  * reference from before 77.17.0 sends none. That every commit carries a key,
  * and how the client follows a commit the gateway still runs, is tested in
  * hx2's net.rs and in hx's src/commit-by-key.test.ts, not here. In the body
- * `"commitKey":"<key>"` takes its own length plus one comma, wherever it sits.
+ * `"commitKey":"<key>"` takes its own length plus one comma, wherever it sits,
+ * and the request's content-length header counts those bytes too.
  */
-export function withoutCommitKey(r: RecordedRequest): { body: unknown; bodyBytes: number } {
+export function withoutCommitKey(r: RecordedRequest): { body: unknown; bodyBytes: number; headers: Record<string, string> } {
   const body = r.body as Record<string, unknown> | undefined;
   if (!KEYED_COMMIT_PATHS.has(r.path) || !body || typeof body !== "object" || typeof body.commitKey !== "string") {
-    return { body: r.body, bodyBytes: r.bodyBytes };
+    return { body: r.body, bodyBytes: r.bodyBytes, headers: r.headers };
   }
   const { commitKey, ...rest } = body;
   const keyBytes = Buffer.byteLength(`"commitKey":${JSON.stringify(commitKey)}`) + 1;
-  return { body: rest, bodyBytes: r.bodyBytes - keyBytes };
+  const headers = { ...r.headers };
+  const length = headers["content-length"];
+  if (length !== undefined && /^\d+$/.test(length)) headers["content-length"] = String(Number(length) - keyBytes);
+  return { body: rest, bodyBytes: r.bodyBytes - keyBytes, headers };
 }
 
 function normalizeRequest(r: RecordedRequest, ctx: NormalizeContext): NormalizedRequest {
+  const { body, bodyBytes, headers: recordedHeaders } = withoutCommitKey(r);
   const headers: Record<string, string> = {};
-  for (const [k, v] of Object.entries(r.headers)) {
+  for (const [k, v] of Object.entries(recordedHeaders)) {
     if (HEADER_SKIP.has(k)) continue;
     // hx2 names itself to let.ai: `user-agent: hx2/<version>` where the
     // TypeScript client sends its runtime's default (the program doc, rule 4,
@@ -637,7 +642,6 @@ function normalizeRequest(r: RecordedRequest, ctx: NormalizeContext): Normalized
     if (k === "user-agent" && ctx.candidateName === "hx2") continue;
     headers[k] = normalizeText(v, ctx);
   }
-  const { body, bodyBytes } = withoutCommitKey(r);
   return {
     method: r.method,
     path: normalizeText(r.path, ctx),
