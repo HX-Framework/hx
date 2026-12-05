@@ -605,6 +605,27 @@ interface NormalizedRequest {
   status: number;
 }
 
+/** The routes whose body carries the commit's key (hx 77.17.0, hx2 78.1.0). */
+const KEYED_COMMIT_PATHS = new Set(["/sessions/commit", "/sessions/agent-commit"]);
+
+/**
+ * A commit's body without its key, and its size without the key's bytes. The
+ * key is random for every commit, so no two runs send the same one, and a
+ * reference from before 77.17.0 sends none. That every commit carries a key,
+ * and how the client follows a commit the gateway still runs, is tested in
+ * hx2's net.rs and in hx's src/commit-by-key.test.ts, not here. In the body
+ * `"commitKey":"<key>"` takes its own length plus one comma, wherever it sits.
+ */
+export function withoutCommitKey(r: RecordedRequest): { body: unknown; bodyBytes: number } {
+  const body = r.body as Record<string, unknown> | undefined;
+  if (!KEYED_COMMIT_PATHS.has(r.path) || !body || typeof body !== "object" || typeof body.commitKey !== "string") {
+    return { body: r.body, bodyBytes: r.bodyBytes };
+  }
+  const { commitKey, ...rest } = body;
+  const keyBytes = Buffer.byteLength(`"commitKey":${JSON.stringify(commitKey)}`) + 1;
+  return { body: rest, bodyBytes: r.bodyBytes - keyBytes };
+}
+
 function normalizeRequest(r: RecordedRequest, ctx: NormalizeContext): NormalizedRequest {
   const headers: Record<string, string> = {};
   for (const [k, v] of Object.entries(r.headers)) {
@@ -616,13 +637,14 @@ function normalizeRequest(r: RecordedRequest, ctx: NormalizeContext): Normalized
     if (k === "user-agent" && ctx.candidateName === "hx2") continue;
     headers[k] = normalizeText(v, ctx);
   }
+  const { body, bodyBytes } = withoutCommitKey(r);
   return {
     method: r.method,
     path: normalizeText(r.path, ctx),
     query: normalizeText(r.query, ctx),
     headers,
-    ...(r.body !== undefined ? { body: normalizeJson(r.body, ctx) } : {}),
-    bodyBytes: r.bodyBytes,
+    ...(body !== undefined ? { body: normalizeJson(body, ctx) } : {}),
+    bodyBytes,
     ...(r.bodySha256 ? { bodySha256: r.bodySha256 } : {}),
     status: r.status,
   };

@@ -543,6 +543,207 @@ pub fn request_manual(
     send_once(label, method, url, headers, None, timeout_ms, progress)
 }
 
+// ── The proxy a host names ──────────────────────────────────────────────────
+//
+// Bun's fetch, and so the TypeScript client, sends its requests through the
+// proxy the environment names: HTTPS_PROXY for an https URL and HTTP_PROXY for
+// an http one, each also in lower case, except to the hosts NO_PROXY names. On
+// a network that lets traffic out only through a proxy hx works, and hx2, which
+// always connected directly, did not. An https request now goes through the
+// proxy's tunnel (`CONNECT host:port`), and an http one is sent to the proxy
+// with its whole URL on the request line, as Bun sends both. A proxy reached
+// over TLS (an `https://` proxy URL) is not used: the request goes directly,
+// as it did before.
+
+/// A proxy from the environment: where to connect, and the credentials its URL carried.
+#[derive(Clone, Debug, PartialEq)]
+struct Proxy {
+    host: String,
+    port: u16,
+    /// `Basic <base64 of user:password>`, from the proxy URL's user info.
+    authorization: Option<String>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The variables a test reads its proxy from, in place of the process's.
+    static TEST_PROXY_ENV: std::cell::RefCell<Option<HashMap<String, String>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// One variable of the environment a proxy is read from.
+fn proxy_env(name: &str) -> Option<String> {
+    #[cfg(test)]
+    {
+        if let Some(found) = TEST_PROXY_ENV.with(|env| env.borrow().as_ref().map(|vars| vars.get(name).cloned())) {
+            return found;
+        }
+    }
+    std::env::var(name).ok()
+}
+
+/// The first of `names` set to more than spaces, trimmed.
+fn first_set(get: &dyn Fn(&str) -> Option<String>, names: &[&str]) -> Option<String> {
+    names.iter().filter_map(|name| get(name)).map(|value| value.trim().to_string()).find(|value| !value.is_empty())
+}
+
+/// The proxy to reach `u` through, or None to connect directly.
+fn proxy_for(u: &Url, get: &dyn Fn(&str) -> Option<String>) -> Option<Proxy> {
+    let names: &[&str] = if u.scheme == "https" { &["HTTPS_PROXY", "https_proxy"] } else { &["HTTP_PROXY", "http_proxy"] };
+    let raw = first_set(get, names)?;
+    if no_proxy_covers(&u.host, u.port, first_set(get, &["NO_PROXY", "no_proxy"]).as_deref()) {
+        return None;
+    }
+    parse_proxy(&raw)
+}
+
+/// `%XX` escapes decoded, as a proxy URL's user info writes them.
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let escaped = std::str::from_utf8(&bytes[i + 1..i + 3]).ok().and_then(|hex| u8::from_str_radix(hex, 16).ok());
+            if let Some(b) = escaped {
+                out.push(b);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// A host and its port from `host`, `host:port`, `[v6]` or `[v6]:port`.
+fn split_host_port(text: &str) -> (String, Option<u16>) {
+    if let Some(rest) = text.strip_prefix('[') {
+        if let Some(end) = rest.find(']') {
+            let port = rest[end + 1..].strip_prefix(':').and_then(|p| p.parse::<u16>().ok());
+            return (rest[..end].to_string(), port);
+        }
+    }
+    if text.matches(':').count() == 1 {
+        if let Some((host, port)) = text.split_once(':') {
+            return (host.to_string(), port.parse::<u16>().ok());
+        }
+    }
+    (text.to_string(), None)
+}
+
+/// `http://[user[:password]@]host[:port]`, or a bare `host[:port]`.
+fn parse_proxy(raw: &str) -> Option<Proxy> {
+    let (scheme, rest) = match raw.split_once("://") {
+        Some((scheme, rest)) => (scheme.to_ascii_lowercase(), rest),
+        None => ("http".to_string(), raw),
+    };
+    if scheme != "http" {
+        return None;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let (userinfo, hostport) = match authority.rsplit_once('@') {
+        Some((userinfo, hostport)) => (Some(userinfo), hostport),
+        None => (None, authority),
+    };
+    let (host, port) = split_host_port(hostport);
+    if host.is_empty() {
+        return None;
+    }
+    let authorization = userinfo
+        .filter(|info| !info.is_empty())
+        .map(|info| format!("Basic {}", crate::crypto::base64(percent_decode(info).as_bytes())));
+    Some(Proxy { host: host.to_ascii_lowercase(), port: port.unwrap_or(80), authorization })
+}
+
+/// Whether NO_PROXY names this host, which is then reached directly. An
+/// entry is `*` (every host), a host name, a domain that covers its
+/// subdomains (`example.com` and `.example.com` both cover `a.example.com`),
+/// or an address; an entry with a port covers that port only.
+fn no_proxy_covers(host: &str, port: u16, list: Option<&str>) -> bool {
+    let list = match list {
+        Some(list) => list,
+        None => return false,
+    };
+    let host = host.trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
+    for raw in list.split(|c: char| c == ',' || c.is_whitespace()) {
+        let entry = raw.trim().to_ascii_lowercase();
+        if entry.is_empty() {
+            continue;
+        }
+        if entry == "*" {
+            return true;
+        }
+        let (name, entry_port) = split_host_port(&entry);
+        if let Some(p) = entry_port {
+            if p != port {
+                continue;
+            }
+        }
+        let name = name.trim_start_matches("*.").trim_start_matches('.').to_string();
+        if name.is_empty() {
+            continue;
+        }
+        if host == name || host.ends_with(&format!(".{}", name)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// A TCP connection to `host:port`, trying each address it resolves to.
+fn dial(host: &str, port: u16, deadline: Duration, label: &str, timeout_ms: u64) -> Result<TcpStream, NetError> {
+    let addrs = (host, port).to_socket_addrs().map_err(|_| NetError::Other(UNABLE_TO_CONNECT.to_string()))?;
+    let mut last_err: Option<std::io::Error> = None;
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, deadline) {
+            Ok(s) => return Ok(s),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(match last_err {
+        Some(e) if e.kind() == std::io::ErrorKind::TimedOut => timed_out(label, timeout_ms),
+        _ => NetError::Other(UNABLE_TO_CONNECT.to_string()),
+    })
+}
+
+/// Ask the proxy on `s` for a tunnel to `host:port` (`CONNECT`), and read its
+/// answer up to the blank line, one byte at a time so that nothing of the
+/// tunnel is taken. A 2xx opens the tunnel; anything else is the proxy's
+/// refusal, and ends the request.
+fn open_tunnel(s: &TcpStream, host: &str, port: u16, proxy: &Proxy, deadline: Duration, label: &str, timeout_ms: u64) -> Result<(), NetError> {
+    let _ = s.set_read_timeout(Some(deadline));
+    let _ = s.set_write_timeout(Some(deadline));
+    let authority = if host.contains(':') { format!("[{}]:{}", host, port) } else { format!("{}:{}", host, port) };
+    let mut head = format!("CONNECT {} HTTP/1.1\r\nhost: {}\r\n", authority, authority);
+    if let Some(a) = &proxy.authorization {
+        head.push_str(&format!("proxy-authorization: {}\r\n", a));
+    }
+    head.push_str("\r\n");
+    let mut writer: &TcpStream = s;
+    writer.write_all(head.as_bytes()).map_err(|e| map_io(e, label, timeout_ms))?;
+    let mut reader: &TcpStream = s;
+    let mut answer: Vec<u8> = Vec::new();
+    let mut byte = [0u8; 1];
+    while !answer.ends_with(b"\r\n\r\n") {
+        let n = reader.read(&mut byte).map_err(|e| map_io(e, label, timeout_ms))?;
+        if n == 0 {
+            return Err(NetError::Other(CONNECTION_CLOSED.to_string()));
+        }
+        answer.push(byte[0]);
+        if answer.len() > 16 * 1024 {
+            return Err(NetError::Other(format!("{}: the proxy's answer to CONNECT has no end", label)));
+        }
+    }
+    let text = String::from_utf8_lossy(&answer).into_owned();
+    let status_line = text.lines().next().unwrap_or("").trim().to_string();
+    let status: u16 = status_line.split_whitespace().nth(1).and_then(|code| code.parse().ok()).unwrap_or(0);
+    if (200..300).contains(&status) {
+        return Ok(());
+    }
+    Err(NetError::Other(format!("{}: the proxy refused the connection: {}", label, status_line)))
+}
+
 /// One exchange on a kept-alive connection when the pool has one for the
 /// origin, else on a fresh one. A pooled connection the peer closed while it
 /// sat idle fails before any response byte arrives; the request is then sent
@@ -563,31 +764,19 @@ fn send_once(
         other => return Err(NetError::Other(format!("{}: unsupported protocol {}:", label, other))),
     };
     let deadline = Duration::from_millis(timeout_ms);
+    // The proxy the environment names for this URL, as Bun's fetch reads it.
+    let proxy = proxy_for(&u, &proxy_env);
     let connect = || -> Result<Conn, NetError> {
-        let addrs = (u.host.as_str(), u.port).to_socket_addrs().map_err(|_| NetError::Other(UNABLE_TO_CONNECT.to_string()))?;
-        let mut last_err: Option<std::io::Error> = None;
-        let mut stream: Option<TcpStream> = None;
-        for addr in addrs {
-            match TcpStream::connect_timeout(&addr, deadline) {
-                Ok(s) => {
-                    stream = Some(s);
-                    break;
-                }
-                Err(e) => last_err = Some(e),
-            }
-        }
-        let s = match stream {
-            Some(s) => s,
-            None => {
-                return Err(match last_err {
-                    Some(e) if e.kind() == std::io::ErrorKind::TimedOut => timed_out(label, timeout_ms),
-                    _ => NetError::Other(UNABLE_TO_CONNECT.to_string()),
-                })
-            }
+        let s = match &proxy {
+            Some(p) => dial(&p.host, p.port, deadline, label, timeout_ms)?,
+            None => dial(&u.host, u.port, deadline, label, timeout_ms)?,
         };
         let _ = s.set_nodelay(true);
         if !tls {
             return Ok(Conn::Plain(s));
+        }
+        if let Some(p) = &proxy {
+            open_tunnel(&s, &u.host, u.port, p, deadline, label, timeout_ms)?;
         }
         let name = rustls::pki_types::ServerName::try_from(u.host.as_str())
             .map(|n| n.to_owned())
@@ -599,10 +788,24 @@ fn send_once(
     let default_port = if tls { 443 } else { 80 };
     let host_name = if u.host.contains(':') { format!("[{}]", u.host) } else { u.host.clone() };
     let host_header = if u.port == default_port { host_name } else { format!("{}:{}", host_name, u.port) };
-    let key = format!("{}://{}:{}", u.scheme, u.host, u.port);
+    // A connection through a proxy is pooled apart from a direct one.
+    let key = match &proxy {
+        Some(p) => format!("{}://{}:{} via {}:{}", u.scheme, u.host, u.port, p.host, p.port),
+        None => format!("{}://{}:{}", u.scheme, u.host, u.port),
+    };
+    // An http request through a proxy names its whole URL on the request line,
+    // and carries the proxy's credentials; an https one goes through the
+    // tunnel `open_tunnel` asked for, and names only its path.
+    let (target, proxy_authorization) = match &proxy {
+        Some(p) if !tls => (format!("http://{}{}", host_header, u.target), p.authorization.clone()),
+        _ => (u.target.clone(), None),
+    };
     let mut head = String::new();
-    head.push_str(&format!("{} {} HTTP/1.1\r\n", method, u.target));
+    head.push_str(&format!("{} {} HTTP/1.1\r\n", method, target));
     head.push_str(&format!("host: {}\r\n", host_header));
+    if let Some(a) = proxy_authorization {
+        head.push_str(&format!("proxy-authorization: {}\r\n", a));
+    }
     head.push_str("connection: keep-alive\r\n");
     head.push_str(&format!("user-agent: {}\r\n", USER_AGENT));
     head.push_str("accept: */*\r\n");
@@ -1038,13 +1241,10 @@ impl Gateway {
         parse_json_body(&res, "append-url")
     }
 
-    /// POST /sessions/commit; returns the parsed response (`totalBytes` matters).
+    /// POST /sessions/commit under a key of its own (`commit_by_key`); returns
+    /// the parsed answer (`totalBytes` matters).
     pub fn commit_chunk(&self, body: &Json) -> Result<Json, NetError> {
-        let res = self.post("commit", "/sessions/commit", &body.stringify(), GATEWAY_TIMEOUT_MS)?;
-        if !res.ok() {
-            return Err(http_error(&res, "commit"));
-        }
-        parse_json_body(&res, "commit")
+        self.commit_by_key("commit", "/sessions/commit", body, &COMMIT_FOLLOW)
     }
 
     /// POST /sessions/verify.
@@ -1101,6 +1301,104 @@ impl Gateway {
             return Ok(None);
         }
         Ok(Some(parse_json_body(&res, "route discovery")?))
+    }
+}
+
+// ── A commit that outlives one request ──────────────────────────────────────
+//
+// src/uploader.ts `commitByKey`. A commit can wait on the gateway for a long
+// time: on the let.ai gateway it waits on the HX Fortress twice, through the
+// Fortress's own connection, and on a bad day that was about 90 s of silence.
+// A network that closes a request silent for 60 s (a VPN), or this client's
+// own 60 s read timeout, then ended the request while the commit ran on, and
+// the chunk was uploaded again. So every commit carries a key (`commitKey`). A
+// gateway that knows keys answers within about 20 s: the commit's own answer
+// when it ended by then, else 202 with `x-hx-commit: pending`, and the commit
+// runs on there. The answer is then asked for by the key (POST
+// /sessions/commit/status), each ask also answered within about 20 s, until
+// it comes. One key is one commit: asking again never commits the chunk
+// twice. An older gateway ignores the key and answers when the commit ends.
+
+/// The header that marks a gateway's answer about a commit asked for by its key.
+pub const COMMIT_HEADER: &str = "x-hx-commit";
+
+/// The clocks of following a commit the gateway still runs.
+#[derive(Clone, Copy, Debug)]
+pub struct CommitFollowTiming {
+    /// How long the commit is asked about before it counts as failed: far
+    /// past the longest commit the gateway runs (about 3 minutes).
+    pub follow_ms: u64,
+    /// Asks come at most this often: the gateway holds each ask, so a quick
+    /// "pending" means something answers in its place.
+    pub ask_spacing_ms: u64,
+    /// The wait before asking again after an ask that failed, doubled up to the cap.
+    pub retry_min_ms: u64,
+    pub retry_max_ms: u64,
+    /// The read timeout of one ask: past it, an ask that is still silent was
+    /// lost on the way (a NAT that forgot the connection), and the next one goes out.
+    pub ask_deadline_ms: u64,
+}
+
+pub const COMMIT_FOLLOW: CommitFollowTiming = CommitFollowTiming {
+    follow_ms: 5 * 60_000,
+    ask_spacing_ms: 1_000,
+    retry_min_ms: 1_000,
+    retry_max_ms: 10_000,
+    ask_deadline_ms: GATEWAY_TIMEOUT_MS,
+};
+
+/// A commit's answer as the caller reads it: the body of a 2xx, else its HxHttpError.
+fn commit_result(res: &Response, label: &str) -> Result<Json, NetError> {
+    if !res.ok() {
+        return Err(http_error(res, label));
+    }
+    parse_json_body(res, label)
+}
+
+impl Gateway {
+    /// POST a commit under a key of its own, and follow it while the gateway
+    /// says it runs on: ask by the key until the gateway gives the commit's
+    /// answer (`x-hx-commit: answer`), says it knows no such commit (`unknown`,
+    /// 404) or that it was lost (`lost`, 503). An ask that fails, stays silent
+    /// past its read timeout, or is answered without the mark (a proxy's page, a
+    /// busy gateway's 503) is asked again. The start is never sent again: a
+    /// start whose answer is lost fails the commit, as before.
+    pub fn commit_by_key(&self, label: &str, path: &str, body: &Json, timing: &CommitFollowTiming) -> Result<Json, NetError> {
+        let key = crate::crypto::random_uuid();
+        let mut keyed = body.clone();
+        keyed.set("commitKey", Json::str(&key));
+        let first = self.post(label, path, &keyed.stringify(), GATEWAY_TIMEOUT_MS)?;
+        if !(first.status == 202 && first.header(COMMIT_HEADER) == Some("pending")) {
+            return commit_result(&first, label);
+        }
+        let ask = obj(vec![("commitKey", Json::str(&key))]).stringify();
+        let started = std::time::Instant::now();
+        let budget = Duration::from_millis(timing.follow_ms);
+        let mut retry = timing.retry_min_ms;
+        loop {
+            let asked_at = std::time::Instant::now();
+            let asked = self.post(label, "/sessions/commit/status", &ask, timing.ask_deadline_ms).ok();
+            let mark: Option<String> = asked.as_ref().and_then(|res| res.header(COMMIT_HEADER)).map(|m| m.to_string());
+            if let (Some(res), Some(m)) = (asked.as_ref(), mark.as_deref()) {
+                if m != "pending" {
+                    return commit_result(res, label);
+                }
+            }
+            let wait_ms = if mark.as_deref() == Some("pending") {
+                retry = timing.retry_min_ms;
+                timing.ask_spacing_ms.saturating_sub(asked_at.elapsed().as_millis() as u64)
+            } else {
+                // No answer, or one that is not the gateway's about this commit.
+                let wait = retry;
+                retry = (retry * 2).min(timing.retry_max_ms);
+                wait
+            };
+            if started.elapsed() + Duration::from_millis(wait_ms) >= budget {
+                return Err(timed_out(label, timing.follow_ms));
+            }
+            std::thread::sleep(Duration::from_millis(wait_ms));
+            crate::watchdog::beat();
+        }
     }
 }
 
@@ -1239,13 +1537,9 @@ impl Gateway {
         parse_json_body(&res, "agent-append-url")
     }
 
-    /// POST /sessions/agent-commit.
+    /// POST /sessions/agent-commit under a key of its own (`commit_by_key`).
     pub fn commit_agent_chunk(&self, body: &Json) -> Result<Json, NetError> {
-        let res = self.post("agent-commit", "/sessions/agent-commit", &body.stringify(), GATEWAY_TIMEOUT_MS)?;
-        if !res.ok() {
-            return Err(http_error(&res, "agent-commit"));
-        }
-        parse_json_body(&res, "agent-commit")
+        self.commit_by_key("agent-commit", "/sessions/agent-commit", body, &COMMIT_FOLLOW)
     }
 
     /// POST /sessions/workflow with the null fields dropped; an HxHttpError
@@ -1307,4 +1601,353 @@ pub fn agent_commit_body(family: &str, session_id: &str, agent_id: &str, chunk_i
     }
     body.set("meta", drop_nulls(&meta));
     body
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+    use std::thread;
+
+    /// One request as a test server read it.
+    struct Seen {
+        request_line: String,
+        headers: Vec<(String, String)>,
+        body: String,
+    }
+
+    impl Seen {
+        fn header(&self, name: &str) -> Option<&str> {
+            self.headers.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
+        }
+    }
+
+    fn read_request(stream: &TcpStream) -> Option<Seen> {
+        let mut reader = BufReader::new(stream.try_clone().ok()?);
+        let mut request_line = String::new();
+        if reader.read_line(&mut request_line).ok()? == 0 {
+            return None;
+        }
+        let mut headers: Vec<(String, String)> = Vec::new();
+        let mut length = 0usize;
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).ok()? == 0 {
+                return None;
+            }
+            let line = line.trim_end().to_string();
+            if line.is_empty() {
+                break;
+            }
+            if let Some((k, v)) = line.split_once(':') {
+                let (k, v) = (k.trim().to_ascii_lowercase(), v.trim().to_string());
+                if k == "content-length" {
+                    length = v.parse().unwrap_or(0);
+                }
+                headers.push((k, v));
+            }
+        }
+        let mut body = vec![0u8; length];
+        reader.read_exact(&mut body).ok()?;
+        Some(Seen { request_line: request_line.trim_end().to_string(), headers, body: String::from_utf8_lossy(&body).into_owned() })
+    }
+
+    fn respond(mut stream: &TcpStream, status: u16, mark: Option<&str>, body: &str) {
+        let mut head = format!(
+            "HTTP/1.1 {} Answer\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n",
+            status,
+            body.len()
+        );
+        if let Some(m) = mark {
+            head.push_str(&format!("{}: {}\r\n", COMMIT_HEADER, m));
+        }
+        head.push_str("\r\n");
+        let _ = stream.write_all(head.as_bytes());
+        let _ = stream.write_all(body.as_bytes());
+        let _ = stream.flush();
+    }
+
+    /// What a scripted gateway does with a request: answer it, or keep the
+    /// connection open and say nothing, as a link that went silent does.
+    enum Reply {
+        Answer(u16, Option<&'static str>, &'static str),
+        Silent,
+    }
+
+    /// A gateway on a thread of its own that answers its requests in order
+    /// from `script`, and records each one.
+    fn scripted_gateway(script: Vec<Reply>) -> (String, Arc<Mutex<Vec<Seen>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let seen: Arc<Mutex<Vec<Seen>>> = Arc::new(Mutex::new(Vec::new()));
+        let record = Arc::clone(&seen);
+        thread::spawn(move || {
+            let mut script = script.into_iter();
+            let mut silent: Vec<TcpStream> = Vec::new();
+            for stream in listener.incoming() {
+                let stream = match stream {
+                    Ok(s) => s,
+                    Err(_) => continue,
+                };
+                let request = match read_request(&stream) {
+                    Some(r) => r,
+                    None => continue,
+                };
+                record.lock().unwrap().push(request);
+                match script.next() {
+                    Some(Reply::Answer(status, mark, body)) => respond(&stream, status, mark, body),
+                    Some(Reply::Silent) => silent.push(stream),
+                    None => respond(&stream, 500, None, "{\"error\":\"script ended\"}"),
+                }
+            }
+        });
+        (format!("http://127.0.0.1:{}", port), seen)
+    }
+
+    const ANSWER: &str = "{\"ok\":true,\"totalBytes\":10,\"componentCount\":1}";
+    const PENDING: &str = "{\"pending\":true}";
+    const FAST: CommitFollowTiming = CommitFollowTiming {
+        follow_ms: 5_000,
+        ask_spacing_ms: 0,
+        retry_min_ms: 10,
+        retry_max_ms: 20,
+        ask_deadline_ms: 300,
+    };
+
+    fn body() -> Json {
+        commit_body("claude-cli", "s1", "c1", false, None, obj(vec![("eventCount", Json::num(1.0))]))
+    }
+
+    fn key_of(seen: &Seen) -> Option<String> {
+        Json::parse(&seen.body).ok().and_then(|b| b.get_string("commitKey"))
+    }
+
+    #[test]
+    fn a_commit_carries_a_key_and_returns_an_answer_given_at_once() {
+        let (base, seen) = scripted_gateway(vec![Reply::Answer(200, None, ANSWER)]);
+        let gw = Gateway { base_url: base, token: "t".to_string() };
+        let answer = gw.commit_chunk(&body()).expect("the commit's answer");
+        assert_eq!(answer.get_f64("totalBytes"), Some(10.0));
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].request_line, "POST /sessions/commit HTTP/1.1");
+        assert_eq!(key_of(&seen[0]).map(|k| k.len()), Some(36));
+    }
+
+    #[test]
+    fn a_commit_the_gateway_still_runs_is_asked_for_by_the_same_key() {
+        let (base, seen) = scripted_gateway(vec![
+            Reply::Answer(202, Some("pending"), PENDING),
+            Reply::Answer(202, Some("pending"), PENDING),
+            Reply::Answer(200, Some("answer"), ANSWER),
+        ]);
+        let gw = Gateway { base_url: base, token: "t".to_string() };
+        let answer = gw.commit_by_key("commit", "/sessions/commit", &body(), &FAST).expect("the commit's answer");
+        assert_eq!(answer.get_f64("totalBytes"), Some(10.0));
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 3);
+        let key = key_of(&seen[0]).expect("a key");
+        for ask in &seen[1..] {
+            assert_eq!(ask.request_line, "POST /sessions/commit/status HTTP/1.1");
+            assert_eq!(ask.body, format!("{{\"commitKey\":\"{}\"}}", key));
+        }
+    }
+
+    #[test]
+    fn an_ask_that_is_not_the_gateways_answer_or_goes_silent_is_asked_again() {
+        let (base, seen) = scripted_gateway(vec![
+            Reply::Answer(202, Some("pending"), PENDING),
+            Reply::Answer(503, None, "<html>proxy error</html>"),
+            Reply::Silent,
+            Reply::Answer(200, Some("answer"), ANSWER),
+        ]);
+        let gw = Gateway { base_url: base, token: "t".to_string() };
+        let answer = gw.commit_by_key("commit", "/sessions/commit", &body(), &FAST).expect("the commit's answer");
+        assert_eq!(answer.get_f64("totalBytes"), Some(10.0));
+        assert_eq!(seen.lock().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn a_marked_refusal_is_the_commits_own_answer() {
+        let (base, _) = scripted_gateway(vec![
+            Reply::Answer(202, Some("pending"), PENDING),
+            Reply::Answer(503, Some("answer"), "{\"error\":\"vault_offline\",\"destinations\":[{\"vaultOrgId\":\"org-1\",\"reason\":\"vault_offline\"}]}"),
+        ]);
+        let gw = Gateway { base_url: base, token: "t".to_string() };
+        match gw.commit_by_key("commit", "/sessions/commit", &body(), &FAST) {
+            Err(NetError::Http(e)) => {
+                assert_eq!(e.status, 503);
+                assert!(e.vault_offline());
+                assert!(e.message.starts_with("commit failed: 503 "));
+            }
+            other => panic!("expected the held vault, got {:?}", other.map(|j| j.stringify())),
+        }
+    }
+
+    #[test]
+    fn a_lost_commit_and_an_unknown_key_fail_the_commit() {
+        let (base, _) = scripted_gateway(vec![
+            Reply::Answer(202, Some("pending"), PENDING),
+            Reply::Answer(503, Some("lost"), "{\"error\":\"commit_lost\"}"),
+        ]);
+        let gw = Gateway { base_url: base, token: "t".to_string() };
+        match gw.commit_by_key("commit", "/sessions/commit", &body(), &FAST) {
+            Err(NetError::Http(e)) => assert!(e.server_unavailable() && !e.vault_offline()),
+            other => panic!("expected the lost commit, got {:?}", other.map(|j| j.stringify())),
+        }
+        let (base, _) = scripted_gateway(vec![
+            Reply::Answer(202, Some("pending"), PENDING),
+            Reply::Answer(404, Some("unknown"), "{\"error\":\"commit_unknown\"}"),
+        ]);
+        let gw = Gateway { base_url: base, token: "t".to_string() };
+        match gw.commit_by_key("commit", "/sessions/commit", &body(), &FAST) {
+            Err(NetError::Http(e)) => assert_eq!(e.status, 404),
+            other => panic!("expected the unknown key, got {:?}", other.map(|j| j.stringify())),
+        }
+    }
+
+    #[test]
+    fn a_commit_running_past_the_follow_budget_is_given_up() {
+        let script = (0..200).map(|_| Reply::Answer(202, Some("pending"), PENDING)).collect();
+        let (base, _) = scripted_gateway(script);
+        let gw = Gateway { base_url: base, token: "t".to_string() };
+        let timing = CommitFollowTiming { follow_ms: 150, ask_spacing_ms: 20, ..FAST };
+        match gw.commit_by_key("commit", "/sessions/commit", &body(), &timing) {
+            Err(e) => assert!(e.is_timeout(), "{}", e.message()),
+            Ok(j) => panic!("expected a timeout, got {}", j.stringify()),
+        }
+    }
+
+    #[test]
+    fn a_child_lanes_commit_carries_a_key_too() {
+        let (base, seen) = scripted_gateway(vec![Reply::Answer(200, None, ANSWER)]);
+        let gw = Gateway { base_url: base, token: "t".to_string() };
+        let lane = agent_commit_body("claude-cli", "s1", "agent-1", "c1", false, None, obj(vec![("kind", Json::str("subagent"))]));
+        gw.commit_agent_chunk(&lane).expect("the commit's answer");
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen[0].request_line, "POST /sessions/agent-commit HTTP/1.1");
+        assert!(key_of(&seen[0]).is_some());
+    }
+
+    // ── The proxy a host names ──
+
+    fn with_proxy_env<T>(vars: &[(&str, &str)], run: impl FnOnce() -> T) -> T {
+        let map: HashMap<String, String> = vars.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        TEST_PROXY_ENV.with(|env| *env.borrow_mut() = Some(map));
+        let out = run();
+        TEST_PROXY_ENV.with(|env| *env.borrow_mut() = None);
+        out
+    }
+
+    fn env_of(vars: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let map: HashMap<String, String> = vars.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        move |name: &str| map.get(name).cloned()
+    }
+
+    #[test]
+    fn the_proxy_comes_from_the_variable_of_the_urls_scheme() {
+        let env = env_of(&[("HTTPS_PROXY", "http://secure-proxy:3128"), ("http_proxy", "http://plain-proxy:8080")]);
+        let https = parse_url("https://let.example/api").unwrap();
+        let http = parse_url("http://127.0.0.1:9000/api").unwrap();
+        assert_eq!(proxy_for(&https, &env).map(|p| (p.host, p.port)), Some(("secure-proxy".to_string(), 3128)));
+        assert_eq!(proxy_for(&http, &env).map(|p| (p.host, p.port)), Some(("plain-proxy".to_string(), 8080)));
+        assert_eq!(proxy_for(&https, &env_of(&[("HTTP_PROXY", "http://plain-proxy:8080")])), None);
+        assert_eq!(proxy_for(&https, &env_of(&[("HTTPS_PROXY", "  ")])), None);
+        assert_eq!(proxy_for(&https, &env_of(&[("HTTPS_PROXY", "https://tls-proxy:443")])), None);
+    }
+
+    #[test]
+    fn no_proxy_keeps_a_host_its_subdomains_and_a_port_off_the_proxy() {
+        assert!(no_proxy_covers("let.example", 443, Some("*")));
+        assert!(no_proxy_covers("let.example", 443, Some("other.example, let.example")));
+        assert!(no_proxy_covers("hx.let.example", 443, Some(".let.example")));
+        assert!(no_proxy_covers("hx.let.example", 443, Some("let.example")));
+        assert!(!no_proxy_covers("xlet.example", 443, Some("let.example")));
+        assert!(no_proxy_covers("let.example", 443, Some("let.example:443")));
+        assert!(!no_proxy_covers("let.example", 443, Some("let.example:8443")));
+        assert!(no_proxy_covers("::1", 9000, Some("[::1]:9000")));
+        assert!(!no_proxy_covers("let.example", 443, None));
+    }
+
+    #[test]
+    fn a_proxy_urls_credentials_become_its_authorization() {
+        let proxy = parse_proxy("http://user:p%40ss@proxy.example:3128/").unwrap();
+        assert_eq!((proxy.host.as_str(), proxy.port), ("proxy.example", 3128));
+        assert_eq!(proxy.authorization, Some(format!("Basic {}", crate::crypto::base64(b"user:p@ss"))));
+        let bare = parse_proxy("proxy.example").unwrap();
+        assert_eq!((bare.host.as_str(), bare.port, bare.authorization), ("proxy.example", 80, None));
+    }
+
+    #[test]
+    fn an_http_request_goes_to_the_proxy_with_its_whole_url() {
+        let (proxy, seen) = scripted_gateway(vec![Reply::Answer(200, None, "{\"via\":\"proxy\"}")]);
+        let res = with_proxy_env(&[("HTTP_PROXY", proxy.as_str())], || {
+            request("probe", "GET", "http://127.0.0.1:9/hello?x=1", &[], None, 2_000)
+        })
+        .expect("an answer through the proxy");
+        assert_eq!(res.text(), "{\"via\":\"proxy\"}");
+        assert_eq!(seen.lock().unwrap()[0].request_line, "GET http://127.0.0.1:9/hello?x=1 HTTP/1.1");
+    }
+
+    #[test]
+    fn a_host_no_proxy_names_is_reached_directly() {
+        let (direct, direct_seen) = scripted_gateway(vec![Reply::Answer(200, None, "{\"via\":\"direct\"}")]);
+        let res = with_proxy_env(&[("HTTP_PROXY", "http://127.0.0.1:9"), ("NO_PROXY", "127.0.0.1")], || {
+            request("probe", "GET", &format!("{}/hello", direct), &[], None, 2_000)
+        })
+        .expect("a direct answer");
+        assert_eq!(res.text(), "{\"via\":\"direct\"}");
+        assert_eq!(direct_seen.lock().unwrap()[0].request_line, "GET /hello HTTP/1.1");
+    }
+
+    #[test]
+    fn an_https_request_asks_the_proxy_for_a_tunnel_and_a_refusal_ends_it() {
+        let (proxy, seen) = scripted_gateway(vec![Reply::Answer(407, None, "")]);
+        let proxy_with_credentials = proxy.replacen("http://", "http://user:secret@", 1);
+        let res = with_proxy_env(&[("HTTPS_PROXY", proxy_with_credentials.as_str())], || {
+            request("probe", "GET", "https://gw.example/hello", &[], None, 2_000)
+        });
+        match res {
+            Err(NetError::Other(m)) => assert!(m.contains("407"), "{}", m),
+            Err(e) => panic!("expected the proxy's refusal, got {}", e.message()),
+            Ok(r) => panic!("expected the proxy's refusal, got {}", r.status),
+        }
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen[0].request_line, "CONNECT gw.example:443 HTTP/1.1");
+        assert_eq!(seen[0].header("proxy-authorization"), Some(format!("Basic {}", crate::crypto::base64(b"user:secret")).as_str()));
+    }
+
+    #[test]
+    fn an_open_tunnel_passes_bytes_both_ways() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept() {
+                let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+                let mut line = String::new();
+                while reader.read_line(&mut line).map(|n| n > 0).unwrap_or(false) {
+                    if line == "\r\n" {
+                        break;
+                    }
+                    line.clear();
+                }
+                let mut out = &stream;
+                let _ = out.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n");
+                let mut echo = [0u8; 4];
+                if reader.read_exact(&mut echo).is_ok() {
+                    let _ = out.write_all(&echo);
+                }
+            }
+        });
+        let s = dial("127.0.0.1", port, Duration::from_millis(2_000), "probe", 2_000).expect("dial");
+        let proxy = Proxy { host: "127.0.0.1".to_string(), port, authorization: None };
+        open_tunnel(&s, "gw.example", 443, &proxy, Duration::from_millis(2_000), "probe", 2_000).expect("a tunnel");
+        let mut out = &s;
+        out.write_all(b"ping").expect("write");
+        let mut back = [0u8; 4];
+        let mut input = &s;
+        input.read_exact(&mut back).expect("read");
+        assert_eq!(&back, b"ping");
+    }
 }

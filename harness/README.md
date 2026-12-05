@@ -338,6 +338,17 @@ deepest root above the folder and sent no rows or Recents, so:
 | --- | --- |
 | The mirror carries Codex's whole sidebar | a run whose version predates it (hx before 77.16.2, hx2 before 78.0.7) is not held to the Codex fixture; when the reference predates it, its `/sessions/group-mirror` requests, the stored mirror, its `[groups]` log lines and its mirror hash in `state.json` leave the comparison, and the candidate is held to the fixture instead |
 
+### Contract taught for commits by key (77.17.0, hx2 78.1.0)
+
+Every commit and child-lane commit carries `commitKey`, a key of its own, and
+a commit the gateway still runs is followed by asking
+`/sessions/commit/status` by that key. The key is random for every commit, and
+a reference from before these versions sends none, so:
+
+| What a server, a person or the UI can see | Rule |
+| --- | --- |
+| A commit's body and size | `/sessions/commit` and `/sessions/agent-commit` are compared without `commitKey`, and their size without the key's bytes (`withoutCommitKey`). The fake gateway answers every commit at once, so no run asks by a key; the following is tested in hx2's `net.rs` and in hx's `src/commit-by-key.test.ts` |
+
 ### Goldens
 
 `harness/golden/<Linux|macOS>/<scenario>/<step>.txt` hold normalized CLI

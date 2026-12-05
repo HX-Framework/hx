@@ -269,10 +269,28 @@ For each change, the chunk between `state.offset` and EOF (trimmed at the last
 3. `POST /api/sessions/commit` — the gateway composes staging into the canonical object and updates the `sessions` row.
 4. Bump `state.offset`.
 
+Every commit carries a key of its own (`commitKey`). A gateway can take a
+long time over a commit: the let.ai gateway reaches an HX Fortress through the
+Fortress's own connection, twice per commit, and a network that closes a
+request silent for 60 s (a VPN) used to cut the answer while the commit ran on.
+A gateway that knows keys answers within about 20 s: the commit's own answer,
+or `202` with `x-hx-commit: pending` while it runs on. hx then asks for the
+answer by the key (`POST /api/sessions/commit/status`), each ask also answered
+within about 20 s, for up to 5 minutes. One key is one commit, so asking again
+never commits the chunk twice. An older gateway ignores the key and answers
+when the commit ends, as before.
+
 Every gateway and storage call runs under a deadline (60 s for the small
 JSON calls, 60 s plus one second per 64 KiB for a chunk PUT), so a peer that
 accepts a connection and never answers surfaces as a retryable error instead
 of pinning an upload worker.
+
+On a network that lets traffic out only through a proxy, every gateway and
+storage call goes through the proxy the environment names: `HTTPS_PROXY` for
+an https URL and `HTTP_PROXY` for an http one (either also in lower case),
+except to the hosts `NO_PROXY` names. hx gets this from Bun's fetch; hx2
+reads the same variables (from 78.1.0) and asks the proxy for a tunnel
+(`CONNECT`) for an https URL.
 
 ### Progress watchdog
 
