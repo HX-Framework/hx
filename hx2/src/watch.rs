@@ -111,6 +111,8 @@ pub struct Ctx {
     pub last_log_ms: Arc<AtomicU64>,
     /// What the last pass saw and decided (see `tick_once`).
     tick_cache: Mutex<Option<TickCache>>,
+    /// The sessions the gateway asked a code checkpoint of (code.rs).
+    pub code: crate::code::CodeQueue,
 }
 
 /// What a pass hands to the pool is a function of the catalog, the state
@@ -175,6 +177,7 @@ impl Ctx {
             beat,
             last_log_ms: Arc::new(AtomicU64::new(now_ms() as u64)),
             tick_cache: Mutex::new(None),
+            code: crate::code::CodeQueue::default(),
         }
     }
 
@@ -646,6 +649,8 @@ fn ingest_one(ctx: &Ctx, file: &DiscoveredFile, opts: &WatchOptions) -> Result<b
     let mut last_unavailable: Option<HxHttpError> = None;
     let mut held_blocker: Option<Blocker> = None;
     let mut artifact_text: Option<String> = None;
+    // The gateway asks for this session's code beside its transcript (code.rs).
+    let mut code_wanted = false;
     let mut unavailable_dests: HashSet<String> = HashSet::new();
     let mut sent_by_dest: HashMap<String, u64> = HashMap::new();
     let mut slice_summaries: HashMap<String, (u64, ChunkSummary)> = HashMap::new();
@@ -767,6 +772,9 @@ fn ingest_one(ctx: &Ctx, file: &DiscoveredFile, opts: &WatchOptions) -> Result<b
                     ]);
                     let body = crate::net::commit_body(&family, &session_id, &step.chunk_id, step.replace, step.vault_org_id.as_deref(), meta);
                     let commit = upload_gw.commit_chunk(&body)?;
+                    if commit.get("codeWanted").and_then(|v| v.as_bool()) == Some(true) {
+                        code_wanted = true;
+                    }
                     let total_bytes = commit.get_f64("totalBytes").unwrap_or(-1.0);
                     let self_heal = *ctx.self_heal.lock().unwrap_or_else(|e| e.into_inner());
                     let diverged = !route.fortress && self_heal == Some(true) && step.vault_org_id.is_none() && total_bytes != end_offset as f64;
@@ -860,6 +868,13 @@ fn ingest_one(ctx: &Ctx, file: &DiscoveredFile, opts: &WatchOptions) -> Result<b
             return Err(IngestError::Upstream { reason: hb.reason.clone(), blocker: Some(hb) });
         }
         return Ok(false);
+    }
+    // The session's code checkpoint, sent by its own worker: never holds up the transcript.
+    if code_wanted {
+        let cwd = crate::code::cwd_of_transcript(&file.path).or_else(|| fstate.get_string("cwd").map(|c| crate::code::expand_home(&c)));
+        if let Some(cwd) = cwd {
+            ctx.code.want(&family, &session_id, &cwd);
+        }
     }
     // Best-effort sidecar sync — a failure must never fail the transcript.
     if let Some(text) = &artifact_text {
@@ -1487,6 +1502,13 @@ fn audit_canonicals(ctx: &Ctx, opts: &WatchOptions) -> Result<(), NetError> {
             let sid = fs.get_string("sessionId").unwrap_or_default();
             let r = results.iter().find(|r| r.get_string("family").as_deref() == Some(family.as_str()) && r.get_string("sessionId").as_deref() == Some(sid.as_str()));
             let status = r.and_then(|r| r.get_string("status"));
+            // A session attached to a goal after it stopped: the verify asks for its code too.
+            if status.as_deref() != Some("deleted") && r.and_then(|r| r.get("codeWanted")).and_then(|v| v.as_bool()) == Some(true) {
+                let cwd = crate::code::cwd_of_transcript(path).or_else(|| fs.get_string("cwd").map(|c| crate::code::expand_home(&c)));
+                if let Some(cwd) = cwd {
+                    ctx.code.want(&family, &sid, &cwd);
+                }
+            }
             if status.as_deref() == Some("deleted") {
                 ctx.store.record_deleted_session(&family, &sid).map_err(NetError::Other)?;
                 ctx.log(&format!("[hx] {}… was permanently deleted on the server — uploads stopped (local file kept)", short_id(&sid)));
@@ -1611,6 +1633,7 @@ pub fn start_watch(ctx: Arc<Ctx>, opts: WatchOptions, hooks: Option<DaemonHooks>
     trim_activity();
 
     if !opts.one_shot {
+        crate::code::spawn_worker(ctx.clone());
         ctx.store.arm_coalesced();
         let logger = ctx.clone();
         let log_fn: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(move |m: &str| logger.log(m));

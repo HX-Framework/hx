@@ -1565,6 +1565,19 @@ impl Gateway {
         Ok(json.get_f64("count").unwrap_or(0.0))
     }
 
+    /// POST /sessions/code: a session's code checkpoint (code.rs), sent only when the gateway
+    /// asked for it. An HxHttpError on failure, so the worker tells a refusal from an outage.
+    pub fn upload_code(&self, family: &str, session_id: &str, checkpoint: Json) -> Result<(), NetError> {
+        let body = obj(vec![("family", Json::str(family)), ("sessionId", Json::str(session_id)), ("checkpoint", checkpoint)]);
+        // Up to 8 MB of bundle in base64: more time than a sidecar of words.
+        let res = self.post("code upload", "/sessions/code", &body.stringify(), 4 * GATEWAY_TIMEOUT_MS)?;
+        if !res.ok() {
+            return Err(http_error(&res, "code upload"));
+        }
+        parse_json_body(&res, "code upload")?;
+        Ok(())
+    }
+
     /// POST /sessions/plan.
     pub fn upload_plan(&self, family: &str, session_id: &str, plan_file_path: &str, content: &str) -> Result<(), NetError> {
         let body = obj(vec![
