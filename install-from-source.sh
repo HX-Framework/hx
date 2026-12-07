@@ -3,8 +3,9 @@
 #
 # Reaches the same running, connected hx daemon as the prebuilt
 # `curl … | sh` installer, but compiles the binary locally from this checkout
-# instead of downloading it: Bun builds the web UI (ui/), and cargo builds hx
-# with it embedded. Everything after the build — seeding the gateway URL into
+# instead of downloading it: cargo builds hx, with the web UI the checkout
+# carries already built (ui/dist) embedded. It needs Rust and nothing else.
+# Everything after the build — seeding the gateway URL into
 # ~/.let/hx/config.json and the interactive `hx connect` device flow (which
 # opens your browser) — is identical to the binary installer.
 #
@@ -48,10 +49,9 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
-# --- require Rust and Bun (offer to install each) -----------------------
-# cargo builds hx; Bun builds the web UI that hx embeds (`hx ui`). rustup puts
-# cargo in ~/.cargo/bin and edits the shell rc, which a shell opened before it
-# has not read: look there first.
+# --- require Rust (offer to install it) ---------------------------------
+# cargo builds hx. rustup puts cargo in ~/.cargo/bin and edits the shell rc,
+# which a shell opened before it has not read: look there first.
 CARGO_BIN="${CARGO_HOME:-$HOME/.cargo}/bin"
 if ! command -v cargo >/dev/null 2>&1 && [ -x "$CARGO_BIN/cargo" ]; then
   export PATH="$CARGO_BIN:$PATH"
@@ -69,28 +69,10 @@ if ! command -v cargo >/dev/null 2>&1; then
       ;;
   esac
 fi
-if ! command -v bun >/dev/null 2>&1; then
-  printf "Bun is required to build hx's web UI. Install Bun now? (Y/n) " >&2
-  read ans </dev/tty || ans=""
-  case "$ans" in
-    [nN]*) echo "Install Bun then re-run:  curl -fsSL https://bun.sh/install | bash" >&2; exit 1 ;;
-    *)
-      curl -fsSL https://bun.sh/install | bash
-      # The installer edits shell rc, NOT this process — add bun to PATH now.
-      export BUN_INSTALL="${BUN_INSTALL:-$HOME/.bun}"
-      export PATH="$BUN_INSTALL/bin:$PATH"
-      command -v bun >/dev/null 2>&1 || { echo "hx: Bun install failed." >&2; exit 1; }
-      ;;
-  esac
-fi
-
 # --- build -------------------------------------------------------------
 # Run from the repo root regardless of where the script was invoked from.
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 cd "$SCRIPT_DIR"
-
-echo "Building the web UI…"
-(cd ui && bun install --frozen-lockfile && bun run build)
 
 echo "Building hx…"
 cargo build --release --locked

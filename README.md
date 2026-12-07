@@ -158,13 +158,13 @@ git clone https://github.com/hx-framework/hx && cd hx
 The gateway URL is optional and defaults to production (`https://let.ai/_api/hx-gateway`).
 Pass your workbench's hx gateway explicitly instead (e.g.
 `./install-from-source.sh https://<your-workbench>/_api/hx-gateway`) to connect to a
-different environment. The script needs the Rust toolchain ([rustup](https://rustup.rs))
-to build hx and [Bun](https://bun.sh) to build the web UI it embeds; it offers to install
-whichever is missing. Then it builds the web UI (`bun run build` in `ui/`), builds hx
-(`cargo build --release --locked`), installs `target/release/hx` to `~/.let/bin/hx`
-(ad-hoc code-signing it on macOS), adds `~/.let/bin` to your shell's `PATH`, seeds the
-gateway into `~/.let/hx/config.json`, and hands off to the same interactive `hx connect`
-device flow (browser approval + background mirror).
+different environment. The script needs only the Rust toolchain ([rustup](https://rustup.rs));
+it offers to install it when it is missing. The web UI comes already built with the source
+(`ui/dist`, see [Develop](#develop)). The script builds hx (`cargo build --release --locked`),
+installs `target/release/hx` to `~/.let/bin/hx` (ad-hoc code-signing it on macOS), adds
+`~/.let/bin` to your shell's `PATH`, seeds the gateway into `~/.let/hx/config.json`, and
+hands off to the same interactive `hx connect` device flow (browser approval + background
+mirror).
 
 The `PATH` edit lands in your shell's startup file (`~/.zshrc`, `~/.bashrc`,
 `~/.bash_profile` on macOS, `~/.config/fish/config.fish`, or `~/.profile`), so **new**
@@ -423,16 +423,23 @@ first.
 
 ## Develop
 
-hx is a Rust crate (stable Rust, 1.80 or later). The web UI under `ui/` is a
-React app built with [Bun](https://bun.sh) `1.3.14`; a build embeds `ui/dist`
-when it exists.
+hx is a Rust crate (stable Rust, 1.80 or later), and building it needs nothing
+else. The web UI that `hx ui` serves is a React app under `ui/src`; its build,
+`ui/dist`, is committed, and every build of hx embeds it.
 
 ```sh
-(cd ui && bun install && bun run build)   # the web UI hx embeds
 cargo run -- <subcmd>                     # run from source, e.g. cargo run -- status
 cargo test --release                      # the suite, as CI runs it
 cargo build --release                     # the binary, at target/release/hx
-bun install && bun run typecheck && bun run lint && bun test scripts   # the scripts
+```
+
+Changing the web UI takes [Bun](https://bun.sh) `1.3.14`: rebuild it and commit
+`ui/dist` with the change. CI builds `ui/src` again and fails when the result is
+not the committed `ui/dist`, byte for byte.
+
+```sh
+(cd ui && bun install && bun run build)   # then commit ui/dist
+bun install && bun run typecheck && bun run lint && bun test scripts   # the repo's scripts
 ```
 
 ## Versioning

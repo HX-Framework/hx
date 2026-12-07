@@ -81,7 +81,7 @@ env:
 
 jobs:
   prepare:
-    name: Version, lockfile and web UI
+    name: Version and lockfile
     runs-on: ubuntu-latest
     timeout-minutes: 15
     outputs:
@@ -115,26 +115,10 @@ jobs:
           fi
           cargo tree --target all --edges normal --depth 1
 
-      # Built once for every target: a build that embeds ui/dist carries the
-      # same web UI on every platform.
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-        with:
-          bun-version: ${{ env.BUN_VERSION }}
-      - name: Build the web UI
-        shell: bash
-        run: |
-          set -euo pipefail
-          bun install --frozen-lockfile
-          cd ui
-          bun install --frozen-lockfile
-          bun run build
-
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: hx-inputs
-          path: |
-            Cargo.lock
-            ui/dist
+          path: Cargo.lock
           if-no-files-found: error
           retention-days: 7
 

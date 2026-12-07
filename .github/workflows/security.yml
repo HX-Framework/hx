@@ -73,7 +73,7 @@ jobs:
         run: |
           docker run --rm -v "$PWD:/src" -w /src \
             semgrep/semgrep@sha256:59fbed6127ea7c5dde3ba6a85142733bb20ea9aaa36120c953904f1539aaf66e \
-            semgrep scan --config auto --severity ERROR --error
+            semgrep scan --config auto --severity ERROR --error --exclude ui/dist
 
   deps:
     name: Dependency audit
