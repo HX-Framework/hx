@@ -1,7 +1,7 @@
 // Embeds the built web UI (ui/dist) into the binary: one entry per file, keyed
-// by its URL path. `hx ui` serves the React app as built, so a release build
-// runs `bun run build` in ui/ first (.github/workflows/release.yml, and
-// install-from-source.sh). Without ui/dist the table is empty and `hx ui` falls
+// by its URL path. `hx ui` serves the React app as built. ui/dist is committed,
+// so a build needs only Rust; CI rebuilds it from ui/src and fails when the
+// committed copy differs. Without ui/dist the table is empty and `hx ui` falls
 // back to serving the source checkout's ui/dist from disk.
 
 use std::env;

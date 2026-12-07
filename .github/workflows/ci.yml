@@ -15,9 +15,9 @@ env:
 jobs:
   # The repo ruleset requires a status check named exactly "Typecheck, lint,
   # and test", so this job keeps that name. It builds the web UI (its build
-  # typechecks it with `tsc -b`), typechecks, lints and tests the scripts, and
-  # builds and tests hx with the web UI embedded, in release mode as the
-  # release builds are.
+  # typechecks it with `tsc -b`) and checks that the committed ui/dist is that
+  # build, typechecks, lints and tests the scripts, and builds and tests hx with
+  # the web UI embedded, in release mode as the release builds are.
   checks:
     name: Typecheck, lint, and test
     runs-on: ubuntu-latest
@@ -36,6 +36,17 @@ jobs:
           cd ui
           bun install --frozen-lockfile
           bun run build
+
+      # ui/dist is committed, so building hx from source needs only Rust. The
+      # build above reproduces it byte for byte (on Linux and macOS alike), so
+      # any difference means ui/src changed without its rebuilt ui/dist.
+      - name: The committed web UI is current
+        run: |
+          if [ -n "$(git status --porcelain -- ui/dist)" ]; then
+            git status --short -- ui/dist
+            echo "::error::ui/dist is not the build of ui/src. Run 'bun install && bun run build' in ui/ and commit ui/dist."
+            exit 1
+          fi
 
       - name: Typecheck
         run: bun run typecheck
@@ -63,20 +74,7 @@ jobs:
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
 
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-        with:
-          bun-version: ${{ env.BUN_VERSION }}
-
-      # One retry for the install: on 10-15 a fresh Windows runner failed to
-      # extract @esbuild/win32-x64's tarball here ("Fail extracting tarball"),
-      # 1 of 35 runs since 10-14. A real install error fails twice.
-      - name: Build web UI
-        shell: bash
-        run: |
-          cd ui
-          bun install --frozen-lockfile || bun install --frozen-lockfile
-          bun run build
-
+      # The committed ui/dist is embedded: no web UI build here.
       - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
 

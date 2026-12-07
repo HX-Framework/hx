@@ -29,6 +29,11 @@ jobs:
         with:
           languages: javascript-typescript
           queries: security-extended
+          # ui/dist is the web UI's build, committed so a source build needs
+          # only Rust; its source, ui/src, is what is analyzed.
+          config: |
+            paths-ignore:
+              - ui/dist
 
       - name: Perform CodeQL analysis
         uses: github/codeql-action/analyze@54f647b7e1bb85c95cddabcd46b0c578ec92bc1a # v4.36.3

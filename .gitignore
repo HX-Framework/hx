@@ -1,8 +1,10 @@
 # Dependencies
 node_modules/
 
-# Build output
+# Build output. The web UI's build, ui/dist, is committed: hx embeds it, so
+# building hx from source needs only Rust (CI checks it matches ui/src).
 dist/
+!/ui/dist/
 build/
 *.tsbuildinfo
 

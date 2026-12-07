@@ -6,9 +6,10 @@
  * (windowless, so the scheduled task does not park a console window on the
  * desktop at every logon and every supervision tick).
  *
- * Both come from one build: the release workflow (and install-from-source.ps1)
- * copies the console hx.exe and sets the subsystem byte on the copy, so the two
- * programs are the same bytes apart from that field. A patched binary was
+ * Both come from one build: the release workflow copies the console hx.exe and
+ * sets the subsystem byte on the copy with this script (install-from-source.ps1
+ * does the same in PowerShell), so the two programs are the same bytes apart
+ * from that field. A patched binary was
  * verified on Windows 11 running as the scheduled task, with no console window
  * and its logs intact.
  *

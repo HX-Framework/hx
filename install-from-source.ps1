@@ -6,9 +6,10 @@
 #   .\install-from-source.ps1 [https://<your-workbench>/_api/hx-gateway]
 #
 # Same destination as the one-line installer, compiling locally instead of
-# downloading: build the web UI with Bun and hx with cargo, make the windowless
-# service build beside it, install both to ~/.let/bin, put that on PATH, seed
-# the gateway into ~/.let/hx/config.json, then hand off to `hx connect`.
+# downloading: build hx with cargo (the web UI the checkout carries, ui/dist, is
+# embedded as it is), make the windowless service build beside it, install both
+# to ~/.let/bin, put that on PATH, seed the gateway into ~/.let/hx/config.json,
+# then hand off to `hx connect`. It needs Rust and nothing else.
 param([string] $GatewayUrl = 'https://let.ai/_api/hx-gateway')
 
 Set-StrictMode -Version Latest
@@ -26,15 +27,27 @@ if (-not (Get-Command cargo -ErrorAction SilentlyContinue) -and (Test-Path (Join
 if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
   Write-Error 'Rust is required to build hx from source. Install it from https://rustup.rs and re-run.'
 }
-if (-not (Get-Command bun -ErrorAction SilentlyContinue)) {
-  Write-Error "Bun is required to build hx's web UI. Install it from https://bun.sh and re-run."
+
+# hx-svc.exe is hx.exe with its PE subsystem set from console (3) to windowless
+# (2): the 16-bit field at the PE header + 0x5C, as scripts/pe-subsystem.ts sets
+# it in the release builds.
+function Set-WindowlessSubsystem([string] $Path) {
+  # .NET reads a relative path against the process's folder, not the location
+  # `cd` set in PowerShell, so resolve it first.
+  $Path = (Resolve-Path -LiteralPath $Path).ProviderPath
+  $b = [IO.File]::ReadAllBytes($Path)
+  if ($b.Length -lt 0x40 -or [BitConverter]::ToUInt16($b, 0) -ne 0x5A4D) { throw "$Path is not a PE image (no MZ)" }
+  $pe = [BitConverter]::ToInt32($b, 0x3C)
+  if ($pe -lt 0 -or $pe + 0x5E -gt $b.Length -or [BitConverter]::ToUInt32($b, $pe) -ne 0x00004550) { throw "$Path is not a PE image (no PE header)" }
+  $cur = [BitConverter]::ToUInt16($b, $pe + 0x5C)
+  if ($cur -eq 2) { return }
+  if ($cur -ne 3) { throw "$Path has subsystem $cur; refusing to patch" }
+  $b[$pe + 0x5C] = 2
+  $b[$pe + 0x5D] = 0
+  [IO.File]::WriteAllBytes($Path, $b)
 }
 
 New-Item -ItemType Directory -Force -Path $InstallDir, $HxDir | Out-Null
-
-Write-Host 'Building the web UI...'
-Push-Location ui
-try { bun install --frozen-lockfile; bun run build } finally { Pop-Location }
 
 # The C runtime is linked statically, as in the released builds: a clean
 # Windows has no Visual C++ runtime.
@@ -49,8 +62,7 @@ if ($LASTEXITCODE -ne 0) { throw "cargo build exited $LASTEXITCODE" }
 New-Item -ItemType Directory -Force -Path dist | Out-Null
 Copy-Item -LiteralPath 'target\release\hx.exe' -Destination 'dist\hx.exe' -Force
 Copy-Item -LiteralPath 'target\release\hx.exe' -Destination 'dist\hx-svc.exe' -Force
-bun scripts/pe-subsystem.ts dist/hx-svc.exe
-if ($LASTEXITCODE -ne 0) { throw "marking hx-svc.exe windowless failed ($LASTEXITCODE)" }
+Set-WindowlessSubsystem 'dist\hx-svc.exe'
 
 # A running .exe cannot be overwritten, only renamed — so stop the mirror first
 # and park anything still held.
