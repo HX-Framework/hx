@@ -1,25 +1,30 @@
 #!/bin/sh
-# hx2 — laptop daemon for hx-vision
+# hx — laptop daemon for hx-vision
 # One-liner install: curl -fsSL <this-url> | sh
 #
 # What this does:
 #   - Detects your OS + CPU arch.
-#   - Downloads the matching gzipped hx2 binary from your workbench
-#     (${HX_GATEWAY_URL}/download/<asset>.gz) with a
-#     live progress bar.
+#   - Downloads the matching gzipped hx binary from your workbench
+#     (${HX_GATEWAY_URL}/download/<asset>.gz) with a live progress bar.
 #   - Decompresses it locally and verifies it against a SHA-256 sum.
-#   - Installs to ~/.let/bin/hx2 (no sudo).
+#   - Installs to ~/.let/bin/hx (no sudo).
 #   - Detects the shell you're actually running (not just your login shell)
 #     and adds ~/.let/bin to its PATH (~/.zshrc, ~/.bash_profile or
 #     ~/.bashrc, ~/.config/fish/config.fish, or ~/.profile).
-#   - Migrates legacy ~/.hx state to ~/.let/hx (same move the hx2 binary
-#     does on first run) and seeds ~/.let/hx/config.json so 'hx2 connect'
+#   - Migrates legacy ~/.hx state to ~/.let/hx (same move the hx binary
+#     does on first run) and seeds ~/.let/hx/config.json so 'hx connect'
 #     knows where to call.
-#   - Ends on one next step: hx2 connect.
+#   - Ends on one next step: hx connect, or hx start on a device that is
+#     already connected.
 #
-# hx2 and hx share ~/.let/hx: one login, one upload state, one background
-# service. A device that already runs hx keeps its login; 'hx2 connect'
-# moves the service to hx2.
+# Older versions of this installer told people to run 'hx login'; that
+# alias still works (the binary accepts both connect and login) so old
+# docs / scripts keep functioning.
+#
+# hx shares ~/.let/hx with the clients before it (the TypeScript hx and
+# hx2): one login, one upload state, one background service. A device that
+# is already connected keeps its login; 'hx start' restarts the service on
+# the binary just installed, and moves it off hx2 when hx2 ran it.
 #
 # Inspect before running:
 #   curl -fsSL <this-url> -o install.sh
@@ -31,7 +36,7 @@ HX_GATEWAY_URL="http://127.0.0.1:47913/_api/hx-gateway"
 HX_DOWNLOAD_BASE="${HX_GATEWAY_URL%/}/download"
 # Dev-build selector appended to every asset fetch. Empty for a normal install;
 # a branch-ref or build-channel query when the workbench rendered a dev-build
-# installer (local-only — the proxy ignores it when deployed).
+# installer (the download proxy decides what each may reach on a deployment).
 HX_QS="?channel=build"
 BIN_DIR="${HOME}/.let/bin"
 
@@ -42,32 +47,32 @@ case "$arch" in
   arm64|aarch64) arch=arm64 ;;
   x86_64|amd64)  arch=x64 ;;
   *)
-    echo "hx2: unsupported CPU arch: $arch" >&2
+    echo "hx: unsupported CPU arch: $arch" >&2
     exit 1
     ;;
 esac
 case "$os" in
   darwin|linux) ;;
   msys*|mingw*|cygwin*|windows*)
-    echo "hx2: Windows is not supported yet. Use WSL2, or contact us." >&2
+    echo "hx: Windows is not supported yet. Use WSL2, or contact us." >&2
     exit 1
     ;;
   *)
-    echo "hx2: unsupported OS: $os" >&2
+    echo "hx: unsupported OS: $os" >&2
     exit 1
     ;;
 esac
 
-asset="hx2-${os}-${arch}"
+asset="hx-${os}-${arch}"
 
 # --- is there a release to install? -------------------------------------
-# The proxy answers the version file with 404 while hx2 has nothing published
+# The proxy answers the version file with 404 while hx has nothing published
 # on this channel. Say so in one line rather than as a failed download. Any
 # other answer, an outage included, falls through to the download below, which
 # reports its own failure.
-release_status=$(curl -sL -o /dev/null -w '%{http_code}' "${HX_DOWNLOAD_BASE}/hx2-version${HX_QS}" 2>/dev/null) || release_status=000
+release_status=$(curl -sL -o /dev/null -w '%{http_code}' "${HX_DOWNLOAD_BASE}/hx-version${HX_QS}" 2>/dev/null) || release_status=000
 if [ "$release_status" = 404 ]; then
-  echo "hx2: no hx2 build has been published yet." >&2
+  echo "hx: no hx build has been published yet." >&2
   exit 1
 fi
 
@@ -180,7 +185,8 @@ pad_to() {
 
 # The pairing-code card: a small boxed label/value table, the same layout the
 # hx binary prints when 'hx connect' runs in the foreground (see
-# packages/hx-client/src/connect.ts renderPairingCard — keep the two in sync).
+# render_pairing_card in hx's connect.rs, in hx-framework/hx — keep the two
+# in sync).
 # Inner width = 3-space pad + label + 3-space gap + value + 3-space pad.
 draw_code_card() {
   _code=$1; _host=$2
@@ -247,7 +253,7 @@ verify_checksum() {
       _act=$(shasum -a 256 "$asset" | awk '{print $1}')
       [ "$_exp" = "$_act" ]
     else
-      echo "hx2: neither sha256sum nor shasum available; cannot verify checksum" >&2
+      echo "hx: neither sha256sum nor shasum available; cannot verify checksum" >&2
       exit 1
     fi
   )
@@ -266,7 +272,7 @@ hide_cursor
 # Save the binary under its asset name in the tempdir: gunzip strips the
 # .gz suffix to leave "$tmp/$asset", which is exactly the filename the
 # .sha256 references, so the verify step resolves it relative to cwd.
-status "Downloading hx2…"
+status "Downloading hx…"
 draw_bar 0 "Downloading"
 : > "$tmp/dl-err"
 curl -fL --silent --show-error -D "$tmp/dl-headers" "${HX_DOWNLOAD_BASE}/${asset}.gz${HX_QS}" -o "$tmp/$asset.gz" 2>"$tmp/dl-err" &
@@ -300,10 +306,10 @@ wait "$dl_pid" || dl_status=$?
 if [ "$dl_status" -ne 0 ]; then
   clear_line
   show_cursor
-  echo "hx2: download failed." >&2
-  [ -s "$tmp/dl-err" ] && sed 's/^/hx2: /' "$tmp/dl-err" >&2
-  echo "hx2: checked: ${HX_DOWNLOAD_BASE}/${asset}.gz" >&2
-  echo "hx2: if this is a fresh deploy, the workbench-api may not yet have" >&2
+  echo "hx: download failed." >&2
+  [ -s "$tmp/dl-err" ] && sed 's/^/hx: /' "$tmp/dl-err" >&2
+  echo "hx: checked: ${HX_DOWNLOAD_BASE}/${asset}.gz" >&2
+  echo "hx: if this is a fresh deploy, the workbench-api may not yet have" >&2
   echo "    GITHUB_PAT_OSS_RELEASES configured — see the workbench docs." >&2
   exit 1
 fi
@@ -312,7 +318,7 @@ draw_bar 85 "Downloading"
 if ! curl -fsSL "${HX_DOWNLOAD_BASE}/${asset}.sha256${HX_QS}" -o "$tmp/$asset.sha256"; then
   clear_line
   show_cursor
-  echo "hx2: failed to download checksum. Aborting." >&2
+  echo "hx: failed to download checksum. Aborting." >&2
   exit 1
 fi
 
@@ -321,8 +327,8 @@ draw_bar 90 "Unpacking"
 if ! gunzip -f "$tmp/$asset.gz" 2>"$tmp/gz-err"; then
   clear_line
   show_cursor
-  echo "hx2: decompress failed. Aborting." >&2
-  [ -s "$tmp/gz-err" ] && sed 's/^/hx2: /' "$tmp/gz-err" >&2
+  echo "hx: decompress failed. Aborting." >&2
+  [ -s "$tmp/gz-err" ] && sed 's/^/hx: /' "$tmp/gz-err" >&2
   exit 1
 fi
 
@@ -331,22 +337,22 @@ draw_bar 96 "Verifying"
 if ! verify_checksum; then
   clear_line
   show_cursor
-  echo "hx2: checksum verification failed — refusing to install." >&2
-  echo "hx2: the download may be corrupt or truncated; re-run to retry." >&2
+  echo "hx: checksum verification failed — refusing to install." >&2
+  echo "hx: the download may be corrupt or truncated; re-run to retry." >&2
   exit 1
 fi
 draw_bar 100 "Verifying"
 end_line
 
 # --- install ---------------------------------------------------------
-mv "$tmp/$asset" "$BIN_DIR/hx2"
-chmod +x "$BIN_DIR/hx2"
+mv "$tmp/$asset" "$BIN_DIR/hx"
+chmod +x "$BIN_DIR/hx"
 
 # macOS Gatekeeper quarantines binaries downloaded via curl. Stripping the
 # quarantine xattr lets first-launch succeed without "cannot be opened
 # because the developer cannot be verified" until we sign + notarize.
 if [ "$os" = darwin ]; then
-  xattr -d com.apple.quarantine "$BIN_DIR/hx2" 2>/dev/null || true
+  xattr -d com.apple.quarantine "$BIN_DIR/hx" 2>/dev/null || true
 fi
 
 # --- detect the shell the user is actually running --------------------
@@ -449,7 +455,7 @@ if grep -qxF "$path_line" "$rc" 2>/dev/null; then
   path_written=1
 elif {
   echo ""
-  echo "# Added by hx2 installer ($(date '+%Y-%m-%d'))"
+  echo "# Added by hx installer ($(date '+%Y-%m-%d'))"
   echo "$path_line"
 } 2>/dev/null >> "$rc"; then
   path_written=1
@@ -501,7 +507,7 @@ if [ ! -f "$hx_config" ]; then
 else
   hx_saved_gw=$(sed -n 's/.*"gatewayBaseUrl"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$hx_config" 2>/dev/null | head -n 1)
   if [ "${hx_saved_gw%/}" != "${HX_GATEWAY_URL%/}" ]; then
-    "$BIN_DIR/hx2" stop >/dev/null 2>&1 || true
+    "$BIN_DIR/hx" stop >/dev/null 2>&1 || true
     rm -f "${hx_config_dir}/state.json"
     printf '{\n  "gatewayBaseUrl": "%s"\n}\n' "$HX_GATEWAY_URL" > "$hx_config"
     chmod 600 "$hx_config" 2>/dev/null || true
@@ -516,7 +522,7 @@ fi
 show_cursor
 
 echo ""
-printf '  %shx2 installed %s%s\n' "$GRN" "$OK_MARK" "$RST"
+printf '  %shx installed %s%s\n' "$GRN" "$OK_MARK" "$RST"
 echo ""
 
 # Cross-environment install: say where the device points now (and where it
@@ -539,32 +545,31 @@ fi
 # follow-up says: a bare 'hx connect' when hx is already on PATH, or a
 # PATH-bridging step (fresh shell / source line) when it isn't.
 hx_on_path=0
-command -v hx2 >/dev/null 2>&1 && hx_on_path=1
+command -v hx >/dev/null 2>&1 && hx_on_path=1
 
 # Already connected? An accessToken in config.json is written by a past
 # 'hx connect' and dropped by 'hx disconnect' (which keeps the gateway URL),
-# so a token in it means THIS device is already linked. Re-running the
-# installer then shouldn't nag them to connect again — say so, and point at
-# the one command that changes it. $hx_config is the post-migration path, so
-# a legacy connected device (config still in ~/.hx a moment ago) lands here
-# too. Runs before the tty probe so it short-circuits in every mode
+# so a token in it means THIS device is already linked, and re-running the
+# installer shouldn't send it through pairing again. What it needs is the
+# binary just installed running the background service: the service may still
+# run the previous hx, or hx2, which shares this login through ~/.let/hx.
+# 'hx start' restarts the service on this binary, and moves it off hx2 when
+# hx2 ran it, so that is the one next step. $hx_config is the post-migration
+# path, so a legacy connected device (config still in ~/.hx a moment ago)
+# lands here too. Runs before the tty probe so it short-circuits in every mode
 # (interactive or CI). The three-way split mirrors the connect paths below:
-# 'hx disconnect' only works in this shell if ~/.let/bin is on PATH, sourcing
+# a bare 'hx start' only works in this shell if ~/.let/bin is on PATH, sourcing
 # only helps if the rc actually took our PATH line, and the absolute path is
 # what's left when neither holds.
 if [ -s "$hx_config" ] && grep -q '"accessToken"' "$hx_config" 2>/dev/null; then
-  # The login is hx's, shared through ~/.let/hx, and the background service
-  # may still run hx. 'hx2 connect' reuses the login (no new pairing) and moves
-  # the service to hx2; on a device that already runs hx2 it restarts it on the
-  # binary just installed.
-  echo "  This device is already connected. To run hx2 on it with the same login, run:"
+  echo "  This device is already connected. To run the hx just installed, run:"
   echo ""
   if [ "$hx_on_path" = 1 ]; then
-    printf '      %shx2 connect%s\n' "$ACC" "$RST"
+    printf '      %shx start%s\n' "$ACC" "$RST"
   elif [ "$path_written" = 1 ]; then
-    printf '      %s%s %s && hx2 connect%s\n' "$ACC" "$source_kw" "$rc" "$RST"
+    printf '      %s%s %s && hx start%s\n' "$ACC" "$source_kw" "$rc" "$RST"
   else
-    printf '      %s%s connect%s\n' "$ACC" "$BIN_DIR/hx2" "$RST"
+    printf '      %s%s start%s\n' "$ACC" "$BIN_DIR/hx" "$RST"
   fi
   echo ""
   exit 0
@@ -608,7 +613,7 @@ if (: </dev/tty) 2>/dev/null && [ -x "$hx_shell_bin" ]; then
         # hx already reachable — no shell bridge needed, just the next step.
         echo "  Connect this device — run:"
         echo ""
-        printf '      %shx2 connect%s\n' "$ACC" "$RST"
+        printf '      %shx connect%s\n' "$ACC" "$RST"
         echo ""
         exit 0
       fi
@@ -618,15 +623,15 @@ if (: </dev/tty) 2>/dev/null && [ -x "$hx_shell_bin" ]; then
         # level and still leave 'hx' unrecognized. Name the binary that works.
         echo "  Connect this device — run:"
         echo ""
-        printf '      %s%s connect%s\n' "$ACC" "$BIN_DIR/hx2" "$RST"
+        printf '      %s%s connect%s\n' "$ACC" "$BIN_DIR/hx" "$RST"
         echo ""
         exit 0
       fi
-      printf '  %sopening a fresh shell so hx2 is ready — type exit to return%s\n' "$DIM" "$RST"
+      printf '  %sopening a fresh shell so hx is ready — type exit to return%s\n' "$DIM" "$RST"
       echo ""
       echo "  Connect this device — run:"
       echo ""
-      printf '      %shx2 connect%s\n' "$ACC" "$RST"
+      printf '      %shx connect%s\n' "$ACC" "$RST"
       echo ""
       rm -rf "$tmp"   # exec replaces this process, so the EXIT trap won't fire
       exec "$hx_shell_bin" $reexec_flags </dev/tty
@@ -638,7 +643,7 @@ if (: </dev/tty) 2>/dev/null && [ -x "$hx_shell_bin" ]; then
       # Truncate up front: a stale log from a previous run would otherwise let
       # the code-lift below grep out last run's (long-expired) pairing code.
       : > "$connect_log"
-      nohup "$BIN_DIR/hx2" connect </dev/null >"$connect_log" 2>&1 &
+      nohup "$BIN_DIR/hx" connect </dev/null >"$connect_log" 2>&1 &
       printf '  %sOpening your browser to connect this device…%s\n' "$DIM" "$RST"
       echo ""
 
@@ -681,7 +686,7 @@ if (: </dev/tty) 2>/dev/null && [ -x "$hx_shell_bin" ]; then
         printf '    %s%s%s\n' "$ACC" "$url" "$RST"
         echo ""
       fi
-      echo "  hx2 keeps running in the background once you approve."
+      echo "  hx keeps running in the background once you approve."
       if [ "$hx_on_path" = 0 ]; then
         # Only meaningful when hx isn't already reachable: bridge THIS shell.
         # Boxed, not a dim footnote — this lands under the pairing card at the
@@ -693,9 +698,9 @@ if (: </dev/tty) 2>/dev/null && [ -x "$hx_shell_bin" ]; then
         # — the one instruction that still leads to a working 'hx'.
         echo ""
         if [ "$path_written" = 1 ]; then
-          draw_cta "Run this to use hx2 in this terminal:" "$source_kw $rc"
+          draw_cta "Run this to use hx in this terminal:" "$source_kw $rc"
           echo ""
-          printf '  %s(new terminals find hx2 automatically)%s\n' "$DIM" "$RST"
+          printf '  %s(new terminals find hx automatically)%s\n' "$DIM" "$RST"
         else
           draw_cta "Couldn't write $rc. Add this line to it:" "$path_line"
         fi
@@ -714,20 +719,20 @@ fi
 if [ "$hx_on_path" = 1 ]; then
   echo "  Connect this device — run:"
   echo ""
-  printf '      %shx2 connect%s\n' "$ACC" "$RST"
+  printf '      %shx connect%s\n' "$ACC" "$RST"
   echo ""
 elif [ "$path_written" = 1 ]; then
   echo "  Connect this device — run:"
   echo ""
-  printf '      %s%s %s && hx2 connect%s\n' "$ACC" "$source_kw" "$rc" "$RST"
+  printf '      %s%s %s && hx connect%s\n' "$ACC" "$source_kw" "$rc" "$RST"
   echo ""
-  printf '  %s(new terminals find hx2 automatically — no source needed)%s\n' "$DIM" "$RST"
+  printf '  %s(new terminals find hx automatically — no source needed)%s\n' "$DIM" "$RST"
   echo ""
 else
   echo "  Connect this device — run:"
   echo ""
-  printf '      %s%s connect%s\n' "$ACC" "$BIN_DIR/hx2" "$RST"
+  printf '      %s%s connect%s\n' "$ACC" "$BIN_DIR/hx" "$RST"
   echo ""
-  printf '  %s(%s is not writable — add %s to it to type a bare hx2)%s\n' "$DIM" "$rc" "$path_line" "$RST"
+  printf '  %s(%s is not writable — add %s to it to type a bare hx)%s\n' "$DIM" "$rc" "$path_line" "$RST"
   echo ""
 fi
