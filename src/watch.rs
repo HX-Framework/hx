@@ -1797,6 +1797,13 @@ pub fn start_watch(ctx: Arc<Ctx>, opts: WatchOptions, hooks: Option<DaemonHooks>
 
     let log_fn = |m: &str| ctx.log(m);
 
+    // let.ai shows a device as connected once the gateway hears from it. The
+    // first pass can take minutes on a machine with a long history (it reads
+    // every session file the state does not know yet, as after a fresh
+    // connect), so the daemon's first beat goes out before it, not after it.
+    if !opts.one_shot {
+        beat_gateway();
+    }
     audit();
     run(&mut watchdog_limit_ms, &mut upload_backoff_ms, &mut pause_uploads_until, &mut was_paused, &mut perf);
     // If nothing but the first pass's progress reports can have reached the
