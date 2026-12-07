@@ -1,5 +1,0 @@
-exit 0
---- stdout
-hx version: <version>
-
---- stderr

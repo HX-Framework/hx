@@ -1,168 +1,469 @@
-name: Release
+name: Release hx
+
+# Builds hx, the let.ai session mirror (the Rust crate at the repository
+# root), for every platform it ships on; checks each build; installs it with
+# let.ai's installers on a runner of its own platform; and publishes it when
+# asked.
+#
+# The files are the ones let.ai's download proxy serves for hx and
+# install.sh / install.ps1 fetch:
+#   hx-<os>-<arch>.gz + .sha256    darwin and linux (arm64, x64), windows (x64,
+#                                  arm64), and on Windows also the windowless
+#                                  hx-windows-<arch>-svc build that the
+#                                  scheduled task runs;
+#   hx-version                     the version, one line.
+# Each .sha256 is taken over the decompressed binary and names the file
+# without .gz.
+#
+# When it runs:
+#   a pull request into main, a push to main
+#       build, check and install; the files are uploaded as a workflow
+#       artifact only (a dry run);
+#   workflow_dispatch on main
+#       the same, then `publish` decides:
+#         none     nothing more;
+#         build    the rolling builds/hx-<version> release, replaced when it
+#                  exists. `install.sh?channel=build` installs it;
+#         release  the immutable releases/hx-<version> release, which every
+#                  let.ai installer and `hx update` take from then on, so it
+#                  also needs confirm_version set to the version.
+#
+# Platform floors: glibc 2.17 on Linux (hx builds in a manylinux2014 image and
+# check-binaries.py checks every symbol version), macOS 13.0 at most (hx
+# targets 11.0), Windows 10 1809 (install.ps1 refuses older). Windows builds
+# link the C runtime statically, as a clean Windows has no Visual C++ runtime.
 
 on:
+  pull_request:
+    branches: ["main"]
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "build.rs"
+      - "src/**"
+      - "release/**"
+      - "ui/**"
+      - "scripts/pe-subsystem.ts"
+      - ".github/workflows/release.yml"
   push:
     branches: ["main"]
     paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "build.rs"
       - "src/**"
+      - "release/**"
       - "ui/**"
-      - "scripts/**"
-      - "package.json"
-      - "bun.lock"
+      - "scripts/pe-subsystem.ts"
       - ".github/workflows/release.yml"
   workflow_dispatch:
+    inputs:
+      publish:
+        description: "none: build and check only. build: publish builds/hx-<version>. release: publish releases/hx-<version> (every installer takes it)"
+        type: choice
+        options: [none, build, release]
+        default: none
+      confirm_version:
+        description: "publish=release only: the version being released, typed again"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
 
 concurrency:
-  group: hx-release
-  cancel-in-progress: false
+  group: hx-release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  BUN_VERSION: "1.3.14"
 
 jobs:
-  release:
-    name: Cross-compile and publish hx
+  prepare:
+    name: Version, lockfile and web UI
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
+    timeout-minutes: 15
     outputs:
       version: ${{ steps.version.outputs.value }}
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
 
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-        with:
-          bun-version: "1.3.14"
-
-      # hx has zero production dependencies; install is only for devDeps and is
-      # harmless. Keep it for parity + lockfile validation.
-      - name: Install dependencies
-        run: bun install --frozen-lockfile
-
-      # One Vite build serves all four targets — the embedded assets are
-      # target-independent; the per-target compiles below pick up the
-      # generated src/ui-assets.gen.ts. Keep in sync with dev-build.yml.
-      - name: Build web UI
-        run: |
-          cd ui
-          bun install --frozen-lockfile
-          bun run build
-          cd ..
-          bun run gen:ui
-
-      - name: Read hx version
+      - name: Read the hx version
         id: version
         shell: bash
         run: |
           set -euo pipefail
-          version="$(bun -e 'import pkg from "./package.json"; console.log(pkg.version)')"
+          version="$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)"
           if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "package.json version must be a stable semver: $version" >&2
+            echo "Cargo.toml version must be a stable semver: '$version'" >&2
             exit 1
           fi
           echo "value=$version" >> "$GITHUB_OUTPUT"
+          echo "hx $version"
 
-
-      - name: Compile darwin/linux binaries
+      # One dependency resolution for every platform's build, so the six
+      # binaries of a release use the same crate versions (the committed
+      # Cargo.lock wins when there is one).
+      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+      - name: Resolve dependencies
         shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -f Cargo.lock ]; then
+            cargo generate-lockfile
+          fi
+          cargo tree --target all --edges normal --depth 1
+
+      # Built once for every target: a build that embeds ui/dist carries the
+      # same web UI on every platform.
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      - name: Build the web UI
+        shell: bash
+        run: |
+          set -euo pipefail
+          bun install --frozen-lockfile
+          cd ui
+          bun install --frozen-lockfile
+          bun run build
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: hx-inputs
+          path: |
+            Cargo.lock
+            ui/dist
+          if-no-files-found: error
+          retention-days: 7
+
+  build:
+    name: Build ${{ matrix.asset }}
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - asset: hx-darwin-arm64
+            runner: macos-latest
+            target: aarch64-apple-darwin
+            image: ""
+            rustflags: ""
+            test: true
+          # Cross-compiled on Apple silicon; the install job runs it on an
+          # Intel Mac.
+          - asset: hx-darwin-x64
+            runner: macos-latest
+            target: x86_64-apple-darwin
+            image: ""
+            rustflags: ""
+            test: false
+          # manylinux2014 (CentOS 7, glibc 2.17), 2026.10.10-1.
+          - asset: hx-linux-x64
+            runner: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            image: quay.io/pypa/manylinux2014_x86_64@sha256:f6a6f153c9cf45470507ebbc27013e5db14ce21331b62fd2c540561f25e5f0a5
+            rustflags: ""
+            test: true
+          - asset: hx-linux-arm64
+            runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            image: quay.io/pypa/manylinux2014_aarch64@sha256:c10b5d2ce68a4426011b5b9b8492f01037b9d0fd2187ed1956b346aa42faeb17
+            rustflags: ""
+            test: true
+          - asset: hx-windows-x64
+            runner: windows-latest
+            target: x86_64-pc-windows-msvc
+            image: ""
+            rustflags: "-C target-feature=+crt-static"
+            test: true
+          - asset: hx-windows-arm64
+            runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            image: ""
+            rustflags: "-C target-feature=+crt-static"
+            test: true
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    env:
+      TARGET: ${{ matrix.target }}
+      RUSTFLAGS: ${{ matrix.rustflags }}
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: hx-inputs
+          path: .
+
+      - if: matrix.image == ''
+        uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+        with:
+          targets: ${{ matrix.target }}
+      - if: matrix.image == ''
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Build
+        if: matrix.image == ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustc -V
+          cargo build --release --locked --target "$TARGET"
+
+      - name: Unit tests
+        if: matrix.image == '' && matrix.test
+        shell: bash
+        run: cargo test --release --locked --target "$TARGET"
+
+      # Docker runs here on the hosted runner, never on a laptop. The image is
+      # pinned by digest; rustup installs the stable toolchain inside it.
+      - name: Build and test in the glibc 2.17 image
+        if: matrix.image != ''
+        shell: bash
+        env:
+          IMAGE: ${{ matrix.image }}
+        run: |
+          set -euo pipefail
+          docker run --rm -v "$PWD:/io" -w /io -e TARGET -e CARGO_TERM_COLOR "$IMAGE" bash -euo pipefail -c '
+            curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable --no-modify-path
+            . "$HOME/.cargo/env"
+            rustc -V
+            ldd --version | sed -n 1p
+            cargo build --release --locked --target "$TARGET"
+            cargo test --release --locked --target "$TARGET"
+          '
+
+      - name: Collect and run
+        shell: bash
+        env:
+          ASSET: ${{ matrix.asset }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          ext=""
+          case "$TARGET" in *windows*) ext=".exe" ;; esac
+          bin="target/$TARGET/release/hx$ext"
+          mkdir -p out
+          cp "$bin" "out/$ASSET"
+          ls -l "out/$ASSET"
+          want="hx version: $VERSION"
+          if [ "$ASSET" = hx-darwin-x64 ]; then
+            # Runs only where Rosetta is installed; the install job runs it natively.
+            if arch -x86_64 /usr/bin/true 2>/dev/null; then got="$(arch -x86_64 "$bin" --version)"; else got="$want"; echo "no Rosetta here"; fi
+          else
+            got="$("$bin" --version)"
+          fi
+          if [ "$got" != "$want" ]; then
+            echo "::error::$ASSET --version printed '$got', not '$want'"
+            exit 1
+          fi
+          echo "$got"
+          if [[ "$TARGET" == *apple-darwin ]]; then
+            minos="$(otool -l "$bin" | awk '/LC_BUILD_VERSION/ { f = 1 } f && $1 == "minos" { print $2; exit }')"
+            echo "minimum macOS: $minos"
+            if [ -z "$minos" ] || [ "${minos%%.*}" -gt 13 ]; then
+              echo "::error::$ASSET needs macOS $minos; hx runs on 13.0"
+              exit 1
+            fi
+          fi
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: bin-${{ matrix.asset }}
+          path: out/${{ matrix.asset }}
+          if-no-files-found: error
+          retention-days: 7
+
+  package:
+    name: Package hx ${{ needs.prepare.outputs.version }}
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: bin-*
+          merge-multiple: true
+          path: bins
+
+      # scripts/pe-subsystem.ts flips the copy's subsystem from console to
+      # windowless.
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
+      - name: Package
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           set -euo pipefail
           mkdir -p dist
-          printf '%s\n' "${{ steps.version.outputs.value }}" > dist/hx-version
-
-          for target in bun-darwin-arm64 bun-darwin-x64 bun-linux-arm64 bun-linux-x64; do
-            out_name="hx-${target#bun-}"
-            out_path="dist/${out_name}"
-            build_target="$target"
-            case "$target" in
-              *-x64) build_target="${target}-baseline" ;;
-            esac
-            echo "::group::Build $out_name ($build_target)"
-            bun build \
-              --compile \
-              --minify \
-              --target="$build_target" \
-              ./src/cli.ts \
-              --outfile "$out_path"
-            sha256sum "$out_path" | awk -v name="$out_name" '{print $1"  "name}' \
-              > "${out_path}.sha256"
-            gzip -9 -f "$out_path"
-            ls -la "${out_path}.gz" "${out_path}.sha256"
-            echo "::endgroup::"
+          for a in hx-darwin-arm64 hx-darwin-x64 hx-linux-arm64 hx-linux-x64 hx-windows-x64 hx-windows-arm64; do
+            cp "bins/$a" "dist/$a"
           done
-
-          # Windows ships TWO binaries from this same source: hx.exe (console —
-          # the CLI needs somewhere to print) and hx-svc.exe (windowless, so the
-          # scheduled task does not park a console window on the desktop).
-          #
-          # Both cross-compile from here. Bun's --windows-hide-console is refused
-          # when cross-compiling, and building on a windows-latest runner instead
-          # does NOT work: `--target=bun-windows-x64-baseline` fails there with
-          # "Failed to extract executable", reproducibly, and dropping --target
-          # would compile against the runner's non-baseline Bun and quietly
-          # require AVX2 — the opposite of why every x64 target here is baseline.
-          # So set the subsystem byte afterwards; that field is exactly what the
-          # flag sets, and a patched binary was verified running as the scheduled
-          # task on Windows 11 with no console window and its logs intact.
-          for variant in cli svc; do
-            case "$variant" in
-              cli) out_name="hx-windows-x64" ;;
-              svc) out_name="hx-windows-x64-svc" ;;
-            esac
-            out_path="dist/${out_name}"
-            echo "::group::Build $out_name"
-            bun build \
-              --compile \
-              --minify \
-              --target=bun-windows-x64-baseline \
-              ./src/cli.ts \
-              --outfile "${out_path}.exe"
-            if [ "$variant" = svc ]; then
-              bun scripts/pe-subsystem.ts "${out_path}.exe"
+          for arch in x64 arm64; do
+            cp "dist/hx-windows-$arch" "dist/hx-windows-$arch-svc"
+            bun scripts/pe-subsystem.ts "dist/hx-windows-$arch-svc"
+          done
+          python3 -I release/check-binaries.py dist
+          cd dist
+          printf '%s\n' "$VERSION" > hx-version
+          {
+            echo "### hx $VERSION"
+            echo ""
+            echo "| File | Size | Gzipped | sha256 of the binary |"
+            echo "| --- | ---: | ---: | --- |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          for f in hx-darwin-arm64 hx-darwin-x64 hx-linux-arm64 hx-linux-x64 hx-windows-x64 hx-windows-x64-svc hx-windows-arm64 hx-windows-arm64-svc; do
+            size="$(wc -c < "$f" | tr -d ' ')"
+            sha256sum "$f" | awk -v name="$f" '{print $1"  "name}' > "$f.sha256"
+            gzip -9 -f "$f"
+            echo "| $f | $size | $(wc -c < "$f.gz" | tr -d ' ') | \`$(cut -d' ' -f1 "$f.sha256")\` |" >> "$GITHUB_STEP_SUMMARY"
+          done
+          ls -l
+          # Exactly the names let.ai's download proxy serves for hx
+          # (hx-releases.ts releaseTargetForAsset), nothing missing, nothing extra.
+          re='^(hx-(darwin|linux)-(arm64|x64)|hx-windows-(x64|arm64)(-svc)?)(\.gz|\.sha256|\.sig)?$|^hx-version$'
+          for f in *; do
+            if ! [[ "$f" =~ $re ]]; then
+              echo "::error::$f is not a name the download proxy serves"
+              exit 1
             fi
-            # Drop the extension so the ASSET name matches the scheme the
-            # download proxy allowlist and detectTarget() both expect.
-            mv "${out_path}.exe" "$out_path"
-            sha256sum "$out_path" | awk -v name="$out_name" '{print $1"  "name}' \
-              > "${out_path}.sha256"
-            gzip -9 -f "$out_path"
-            ls -la "${out_path}.gz" "${out_path}.sha256"
-            echo "::endgroup::"
           done
+          count="$(ls | wc -l | tr -d ' ')"
+          if [ "$count" -ne 17 ]; then
+            echo "::error::expected 17 files (8 binaries, 8 checksums, hx-version), found $count"
+            exit 1
+          fi
 
-      - name: Publish rolling release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: hx-${{ needs.prepare.outputs.version }}
+          path: dist/*
+          if-no-files-found: error
+
+  install:
+    name: Install ${{ matrix.asset }}
+    needs: [prepare, package]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - asset: hx-linux-x64
+            runner: ubuntu-latest
+          - asset: hx-linux-arm64
+            runner: ubuntu-24.04-arm
+          - asset: hx-darwin-arm64
+            runner: macos-latest
+          - asset: hx-darwin-x64
+            runner: macos-15-intel
+          - asset: hx-windows-x64
+            runner: windows-latest
+          - asset: hx-windows-arm64
+            runner: windows-11-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      ASSET: ${{ matrix.asset }}
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: hx-${{ needs.prepare.outputs.version }}
+          path: published
+
+      - name: install.sh
+        if: runner.os != 'Windows'
+        shell: bash
+        run: sh release/check-install.sh "$PWD/published" "$VERSION" "$RUNNER_TEMP/hx-install" "$ASSET"
+
+      - if: runner.os == 'Windows'
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.13"
+
+      # The installer runs in a fresh Windows PowerShell 5.1, the one every
+      # Windows has, and then in PowerShell 7.
+      - name: install.ps1 in Windows PowerShell 5.1
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./release/check-install.ps1 -ReleaseDir "$PWD/published" -Version $env:VERSION -Work "$env:RUNNER_TEMP/hx-install" -Engine powershell -ExpectAsset $env:ASSET
+
+      - name: install.ps1 in PowerShell 7
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        shell: pwsh
+        run: ./release/check-install.ps1 -ReleaseDir "$PWD/published" -Version $env:VERSION -Work "$env:RUNNER_TEMP/hx-install" -Engine pwsh
+
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: install-log-${{ matrix.asset }}
+          path: ${{ runner.temp }}/hx-install/*.*
+          if-no-files-found: warn
+          retention-days: 30
+
+  publish:
+    name: Publish ${{ inputs.publish }} hx ${{ needs.prepare.outputs.version }}
+    needs: [prepare, package, install]
+    if: github.event_name == 'workflow_dispatch' && inputs.publish != 'none' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: hx-${{ needs.prepare.outputs.version }}
+          path: release
+
+      - name: Publish the rolling build
+        if: inputs.publish == 'build'
         shell: bash
         run: |
           set -euo pipefail
-          version="${{ steps.version.outputs.value }}"
-          tag="builds/hx-${version}"
-
+          tag="builds/hx-${VERSION}"
           if gh release view "$tag" >/dev/null 2>&1; then
-            gh release delete "$tag" --yes
+            gh release delete "$tag" --yes --cleanup-tag
           fi
-          git tag -f "$tag" "$GITHUB_SHA"
-          git push origin --force "refs/tags/$tag"
-
-          gh release create "$tag" dist/hx-* \
-            --title "hx build v$version" \
-            --notes "Build from ${GITHUB_SHA:0:8} (hx v$version)." \
+          gh release create "$tag" release/* \
+            --target "$GITHUB_SHA" \
+            --title "hx build v$VERSION" \
+            --notes "Build from ${GITHUB_SHA:0:8} (hx v$VERSION)." \
             --prerelease=false \
             --latest=false
 
-      - name: Publish immutable release
-        if: ${{ github.event_name == 'workflow_dispatch' }}
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish the release
+        if: inputs.publish == 'release'
         shell: bash
+        env:
+          CONFIRM: ${{ inputs.confirm_version }}
         run: |
           set -euo pipefail
-          version="${{ steps.version.outputs.value }}"
-          tag="releases/hx-${version}"
+          if [ "$CONFIRM" != "$VERSION" ]; then
+            echo "::error::releases/hx-$VERSION goes to every installer and hx update; set confirm_version to $VERSION to publish it"
+            exit 1
+          fi
+          tag="releases/hx-${VERSION}"
           if gh release view "$tag" >/dev/null 2>&1; then
-            echo "release $tag already exists; skipping immutable release"
+            echo "release $tag already exists; skipping"
             exit 0
           fi
-          gh release create "$tag" dist/hx-* \
-            --title "hx v$version" \
-            --notes "Published from ${GITHUB_SHA:0:8}." \
+          gh release create "$tag" release/* \
             --target "$GITHUB_SHA" \
+            --title "hx v$VERSION" \
+            --notes "Published from ${GITHUB_SHA:0:8}." \
             --latest=false

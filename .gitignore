@@ -5,7 +5,6 @@ node_modules/
 dist/
 build/
 *.tsbuildinfo
-src/ui-assets.gen.ts
 
 # Logs
 *.log
@@ -27,7 +26,5 @@ Thumbs.db
 # Local agent instructions
 CLAUDE.local.md
 
-# Differential harness scratch (see harness/README.md)
-.harness-work/
-.harness-out/
-harness-out/
+# cargo's build output; nothing under target/ is committed
+/target/

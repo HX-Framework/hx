@@ -3,9 +3,10 @@
 #
 # Reaches the same running, connected hx daemon as the prebuilt
 # `curl … | sh` installer, but compiles the binary locally from this checkout
-# instead of downloading it. Everything after the build — seeding the gateway
-# URL into ~/.let/hx/config.json and the interactive `hx connect` device flow
-# (which opens your browser) — is identical to the binary installer.
+# instead of downloading it: Bun builds the web UI (ui/), and cargo builds hx
+# with it embedded. Everything after the build — seeding the gateway URL into
+# ~/.let/hx/config.json and the interactive `hx connect` device flow (which
+# opens your browser) — is identical to the binary installer.
 #
 # Usage (the gateway URL is optional and defaults to production, let.ai):
 #
@@ -47,9 +48,29 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
-# --- require Bun (offer to install) -------------------------------------
+# --- require Rust and Bun (offer to install each) -----------------------
+# cargo builds hx; Bun builds the web UI that hx embeds (`hx ui`). rustup puts
+# cargo in ~/.cargo/bin and edits the shell rc, which a shell opened before it
+# has not read: look there first.
+CARGO_BIN="${CARGO_HOME:-$HOME/.cargo}/bin"
+if ! command -v cargo >/dev/null 2>&1 && [ -x "$CARGO_BIN/cargo" ]; then
+  export PATH="$CARGO_BIN:$PATH"
+fi
+if ! command -v cargo >/dev/null 2>&1; then
+  printf "Rust is required to build hx from source. Install it with rustup now? (Y/n) " >&2
+  read ans </dev/tty || ans=""
+  case "$ans" in
+    [nN]*) echo "Install Rust then re-run:  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh" >&2; exit 1 ;;
+    *)
+      curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+      # rustup edits shell rc, NOT this process — add cargo to PATH now.
+      export PATH="$CARGO_BIN:$PATH"
+      command -v cargo >/dev/null 2>&1 || { echo "hx: Rust install failed." >&2; exit 1; }
+      ;;
+  esac
+fi
 if ! command -v bun >/dev/null 2>&1; then
-  printf "Bun is required to build from source. Install Bun now? (Y/n) " >&2
+  printf "Bun is required to build hx's web UI. Install Bun now? (Y/n) " >&2
   read ans </dev/tty || ans=""
   case "$ans" in
     [nN]*) echo "Install Bun then re-run:  curl -fsSL https://bun.sh/install | bash" >&2; exit 1 ;;
@@ -68,22 +89,29 @@ fi
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 cd "$SCRIPT_DIR"
 
-echo "Installing dependencies…"
-bun install
+echo "Building the web UI…"
+(cd ui && bun install --frozen-lockfile && bun run build)
 
 echo "Building hx…"
-bun run build
+cargo build --release --locked
 
 # --- install -----------------------------------------------------------
+# Into a temporary name first, then renamed over the old binary: a daemon still
+# running the old one keeps its own copy until it restarts, where copying over
+# it in place could break the running program.
 mkdir -p "$INSTALL_DIR"
-cp "$SCRIPT_DIR/dist/hx" "$BIN"
+TMP="${BIN}.tmp.$$"
+trap 'rm -f "$TMP"' EXIT
+cp "$SCRIPT_DIR/target/release/hx" "$TMP"
 
 # Ad-hoc code signature (macOS only). `--sign -` is an ad-hoc signature — the
 # only no-cost option for a locally built binary. Without it the kernel can
 # kill a freshly compiled unsigned binary with "code signature invalid".
 if [ "$(uname -s)" = "Darwin" ]; then
-  codesign --force --sign - "$BIN"
+  codesign --force --sign - "$TMP"
 fi
+mv "$TMP" "$BIN"
+trap - EXIT
 
 echo "Installed hx to $BIN"
 

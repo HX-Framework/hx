@@ -11,11 +11,12 @@
 # published (and possibly compromised) version isn't proposed the moment it
 # lands — a small supply-chain safeguard.
 #
-# groups batch coupled dependencies into a single PR. hx ships zero production
-# dependencies, so the only groups needed are dev-dependencies (one tidy tooling
-# PR) and all github-actions together — the latter keeps github/codeql-action
-# init and analyze on the same version (a lone init bump fails the CodeQL run).
-# There is no docker ecosystem: hx builds standalone binaries, not an image.
+# groups batch coupled dependencies into a single PR: the tooling's
+# dev-dependencies (one tidy PR), the hx crate's dependencies (Cargo.toml and
+# Cargo.lock together), and all github-actions together, which keeps
+# github/codeql-action init and analyze on the same version (a lone init bump
+# fails the CodeQL run). There is no docker ecosystem: hx builds standalone
+# binaries, not an image.
 version: 2
 updates:
   - package-ecosystem: "bun" # updates package.json + bun.lock together
@@ -27,6 +28,17 @@ updates:
     groups:
       dev-dependencies: # tooling bumps in one tidy PR
         dependency-type: "development"
+
+  - package-ecosystem: "cargo" # the hx crate: Cargo.toml + Cargo.lock
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    cooldown:
+      default-days: 7
+    groups:
+      crates:
+        patterns:
+          - "*"
 
   - package-ecosystem: "github-actions"
     directory: "/"

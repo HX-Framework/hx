@@ -1,5 +1,0 @@
-exit 0
---- stdout
-hx is already on the latest version (v<version>). Nothing to do. 🎉
-
---- stderr

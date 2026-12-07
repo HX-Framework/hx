@@ -6,8 +6,9 @@
 #   .\install-from-source.ps1 [https://<your-workbench>/_api/hx-gateway]
 #
 # Same destination as the one-line installer, compiling locally instead of
-# downloading: build both binaries, install to ~/.let/bin, put that on PATH,
-# seed the gateway into ~/.let/hx/config.json, then hand off to `hx connect`.
+# downloading: build the web UI with Bun and hx with cargo, make the windowless
+# service build beside it, install both to ~/.let/bin, put that on PATH, seed
+# the gateway into ~/.let/hx/config.json, then hand off to `hx connect`.
 param([string] $GatewayUrl = 'https://let.ai/_api/hx-gateway')
 
 Set-StrictMode -Version Latest
@@ -17,29 +18,39 @@ $InstallDir = Join-Path $env:USERPROFILE '.let/bin'
 $HxDir      = Join-Path $env:USERPROFILE '.let/hx'
 $HxExe      = Join-Path $InstallDir 'hx.exe'
 
+# rustup puts cargo in ~/.cargo/bin; a window opened before it ran has no PATH entry for it.
+$cargoBin = Join-Path $env:USERPROFILE '.cargo\bin'
+if (-not (Get-Command cargo -ErrorAction SilentlyContinue) -and (Test-Path (Join-Path $cargoBin 'cargo.exe'))) {
+  $env:Path = "$cargoBin;$env:Path"
+}
+if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
+  Write-Error 'Rust is required to build hx from source. Install it from https://rustup.rs and re-run.'
+}
 if (-not (Get-Command bun -ErrorAction SilentlyContinue)) {
-  Write-Error 'bun is required to build from source. Install it from https://bun.sh and re-run.'
+  Write-Error "Bun is required to build hx's web UI. Install it from https://bun.sh and re-run."
 }
 
 New-Item -ItemType Directory -Force -Path $InstallDir, $HxDir | Out-Null
 
-Write-Host 'Installing dependencies...'
-bun install --frozen-lockfile
-
 Write-Host 'Building the web UI...'
 Push-Location ui
 try { bun install --frozen-lockfile; bun run build } finally { Pop-Location }
-bun run gen:ui
+
+# The C runtime is linked statically, as in the released builds: a clean
+# Windows has no Visual C++ runtime.
+Write-Host 'Building hx...'
+$env:RUSTFLAGS = '-C target-feature=+crt-static'
+cargo build --release --locked
+if ($LASTEXITCODE -ne 0) { throw "cargo build exited $LASTEXITCODE" }
 
 # Two binaries: hx.exe is a console app because the CLI needs a console to print
-# to; hx-svc.exe is windowless so the scheduled task doesn't park a console
-# window on the desktop at every logon. --windows-hide-console only works when
-# compiling ON Windows, which is exactly where this script runs.
+# to; hx-svc.exe is the same program marked windowless, so the scheduled task
+# doesn't park a console window on the desktop at every logon.
 New-Item -ItemType Directory -Force -Path dist | Out-Null
-Write-Host 'Compiling hx.exe...'
-bun build --compile --minify ./src/cli.ts --outfile dist/hx.exe
-Write-Host 'Compiling hx-svc.exe...'
-bun build --compile --minify --windows-hide-console ./src/cli.ts --outfile dist/hx-svc.exe
+Copy-Item -LiteralPath 'target\release\hx.exe' -Destination 'dist\hx.exe' -Force
+Copy-Item -LiteralPath 'target\release\hx.exe' -Destination 'dist\hx-svc.exe' -Force
+bun scripts/pe-subsystem.ts dist/hx-svc.exe
+if ($LASTEXITCODE -ne 0) { throw "marking hx-svc.exe windowless failed ($LASTEXITCODE)" }
 
 # A running .exe cannot be overwritten, only renamed — so stop the mirror first
 # and park anything still held.
