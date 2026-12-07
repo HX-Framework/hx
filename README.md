@@ -18,13 +18,13 @@ no sudo, no Administrator, no system-wide writes. On Windows that rules out a
 Windows Service by construction: the SCM would run it as LocalSystem, which has
 no `%USERPROFILE%` and therefore cannot see `~/.claude` at all.
 
-Prebuilt binaries ship for five targets: `darwin-arm64`, `darwin-x64`,
-`linux-arm64`, `linux-x64`, `windows-x64` (x64 builds use Bun's `baseline`
-target for broad CPU compatibility). Windows also ships a second artifact,
-`windows-x64-svc` — the same program compiled windowless, so the background
-mirror doesn't park a console window on the desktop; the scheduled task runs
-that one and `hx update` keeps both in step. There is no `windows-arm64` Bun
-target, so ARM Windows runs the x64 build under emulation.
+Prebuilt binaries ship for six targets: `darwin-arm64`, `darwin-x64`,
+`linux-arm64`, `linux-x64`, `windows-x64` and `windows-arm64`. Linux builds need
+glibc 2.17 at most, macOS builds run on macOS 11 and later, and Windows builds
+need Windows 10 1809 or later. Windows also ships a second artifact per
+architecture, `windows-<arch>-svc` — the same program compiled windowless, so
+the background mirror doesn't park a console window on the desktop; the
+scheduled task runs that one and `hx update` keeps both in step.
 
 **One client per OS environment.** hx mirrors the machine it is installed on and
 nothing else: a Windows install watches `C:\Users\<you>\.claude`, and an install
@@ -113,13 +113,34 @@ End users install a prebuilt binary with the one-line installer their workbench
 provides:
 
 ```sh
-curl -fsSL <your-workbench>/install.sh | sh
+curl -fsSL <your-workbench>/install.sh | sh     # macOS and Linux
+irm <your-workbench>/install.ps1 | iex          # Windows PowerShell
 hx connect          # approve this device (browser flow) + start the mirror
 ```
 
 `hx connect` seeds the gateway URL into `~/.let/hx/config.json` (hx's single
 source of truth for where to upload) and brings up the background mirror via
-launchd (macOS) or systemd (Linux).
+launchd (macOS), systemd (Linux) or Task Scheduler (Windows).
+
+On a device that is already connected, the installer says so and names one
+next step, `hx start`: it restarts the background mirror on the binary just
+installed.
+
+### From the TypeScript hx or from hx2
+
+hx was a TypeScript program compiled with Bun up to 77.x. This Rust client is
+its port: it shipped as `hx2` (78.x) beside it, and is `hx` from 79.0.0. All
+three keep the same files: `~/.let/bin/hx`, the login and upload state in
+`~/.let/hx`, and one background service (`ai.let.hx-vision`). So:
+
+- the TypeScript hx moves to this one with `hx update`, or by running the
+  installer again and then `hx start`;
+- an hx2 device moves with the installer and `hx start`, which moves the
+  background service from hx2 to hx and removes `~/.let/bin/hx2` (on Windows
+  `hx2.exe`, `hx2-svc.exe` and its Apps & features entry). `hx connect` does
+  the same when it starts the service.
+
+The TypeScript client's source is on the `typescript` branch.
 
 ## Install from sources
 
@@ -130,18 +151,20 @@ downloading:
 
 ```sh
 git clone https://github.com/hx-framework/hx && cd hx
-./install-from-source.sh
+./install-from-source.sh          # macOS and Linux
+.\install-from-source.ps1         # Windows PowerShell
 ```
 
 The gateway URL is optional and defaults to production (`https://let.ai/_api/hx-gateway`).
 Pass your workbench's hx gateway explicitly instead (e.g.
 `./install-from-source.sh https://<your-workbench>/_api/hx-gateway`) to connect to a
-different environment. The script requires [Bun](https://bun.sh) — if it's missing it
-offers to install it for you — then: `bun install` → `bun run build` → installs
-`./dist/hx` to `~/.let/bin/hx` (ad-hoc code-signing it on macOS), adds `~/.let/bin` to
-your shell's `PATH`, seeds the gateway into `~/.let/hx/config.json`, and hands off to the
-same interactive `hx connect` device flow (browser approval + background mirror).
-`bun run install:connect` runs the same entrypoint.
+different environment. The script needs the Rust toolchain ([rustup](https://rustup.rs))
+to build hx and [Bun](https://bun.sh) to build the web UI it embeds; it offers to install
+whichever is missing. Then it builds the web UI (`bun run build` in `ui/`), builds hx
+(`cargo build --release --locked`), installs `target/release/hx` to `~/.let/bin/hx`
+(ad-hoc code-signing it on macOS), adds `~/.let/bin` to your shell's `PATH`, seeds the
+gateway into `~/.let/hx/config.json`, and hands off to the same interactive `hx connect`
+device flow (browser approval + background mirror).
 
 The `PATH` edit lands in your shell's startup file (`~/.zshrc`, `~/.bashrc`,
 `~/.bash_profile` on macOS, `~/.config/fish/config.fish`, or `~/.profile`), so **new**
@@ -288,8 +311,7 @@ of pinning an upload worker.
 On a network that lets traffic out only through a proxy, every gateway and
 storage call goes through the proxy the environment names: `HTTPS_PROXY` for
 an https URL and `HTTP_PROXY` for an http one (either also in lower case),
-except to the hosts `NO_PROXY` names. hx gets this from Bun's fetch; hx2
-reads the same variables (from 78.1.0) and asks the proxy for a tunnel
+except to the hosts `NO_PROXY` names; hx asks the proxy for a tunnel
 (`CONNECT`) for an https URL.
 
 ### Progress watchdog
@@ -381,34 +403,39 @@ first.
 
 ## Develop
 
-Requires [Bun](https://bun.sh) `1.3.14`.
+hx is a Rust crate (stable Rust, 1.80 or later). The web UI under `ui/` is a
+React app built with [Bun](https://bun.sh) `1.3.14`; a build embeds `ui/dist`
+when it exists.
 
 ```sh
-bun install
-bun run dev -- <subcmd>   # run from source, e.g. bun run dev -- status
-bun test                  # run the suite
-bun run typecheck
-bun run lint
-bun run build             # compile a native binary to ./dist/hx
+(cd ui && bun install && bun run build)   # the web UI hx embeds
+cargo run -- <subcmd>                     # run from source, e.g. cargo run -- status
+cargo test --release                      # the suite, as CI runs it
+cargo build --release                     # the binary, at target/release/hx
+bun install && bun run typecheck && bun run lint && bun test scripts   # the scripts
 ```
 
 ## Versioning
 
-`hx version` prints `hx version: <X.Y.Z>` — a stable semver, the single source
-of truth in [`src/version.ts`](src/version.ts) (read from `package.json`).
+`hx --version` prints `hx version: <X.Y.Z>`, the `version` in
+[`Cargo.toml`](Cargo.toml).
 
-Bump the `version` field in [`package.json`](package.json) whenever a change is
-something an hx user could observe — a new or changed command, upload/daemon
-behavior, a fixed bug. `release.yml` publishes whatever version is committed on
-`main`, and `hx update` pulls it when the remote semver is newer than the
-running binary's.
+Bump it whenever a change is something an hx user could observe — a new or
+changed command, upload/daemon behavior, a fixed bug. `release.yml` publishes
+whatever version is committed on `main`, and `hx update` pulls it when the
+remote semver is newer than the running binary's.
 
 ## Releases
 
 `hx update` never talks to GitHub directly. A workbench-side download proxy
 authenticates to GitHub with a token and streams the requested asset back, so
-laptops only ever talk to their own gateway. CI publishes:
+laptops only ever talk to their own gateway. `release.yml` builds, checks and
+installs every platform's binary on each pull request and push to `main`, and
+publishes on manual dispatch from `main`:
 
-- `builds/hx-X.Y.Z` — rolling, overwritten on every push to `main`.
-- `releases/hx-X.Y.Z` — immutable, cut on manual dispatch.
-- `dev/hx-<branch>` — per-branch dev builds (manual dispatch), for local testing only.
+- `builds/hx-X.Y.Z` — rolling, replaced when the same version is built again
+  (`install.sh?channel=build` installs it).
+- `releases/hx-X.Y.Z` — immutable; every installer and `hx update` take it.
+
+Tags up to `releases/hx-77.*` are the TypeScript client's; `releases/hx2-78.*`
+are this client's releases under the name hx2.

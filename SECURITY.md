@@ -89,7 +89,7 @@ today the trust chain is **the gateway's honesty plus TLS**, with no publisher
 signature verified against a key pinned in the client. A compromised or
 successfully impersonated gateway could therefore serve attacker bytes with a
 matching checksum. Adding a pinned-key publisher signature over releases is
-tracked hardening; see the trust-boundary note at the top of `src/update.ts`.
+tracked hardening (`src/update.rs`).
 
 ## Safe Harbor
 

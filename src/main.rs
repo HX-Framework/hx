@@ -1,8 +1,11 @@
-//! hx2 — the hx client in Rust (HX2 program, M3 to M5).
+//! hx — the let.ai session mirror: it watches the Claude Code and Codex
+//! sessions on this machine and uploads them to the gateway it is connected to.
 //!
-//! The binary prints its own file name (`hx2`, or `hx` once renamed) wherever
-//! the TypeScript client prints `hx`, and updates from the release channel of
-//! that name. It carries every command of the client: the daemon (`watch`,
+//! The Rust port of the TypeScript client (the HX2 program, which shipped it as
+//! `hx2` beside `hx`), released as `hx` from 79.0.0. The binary prints its own
+//! file name wherever it names the command (`hx`; an install left from that
+//! program runs as `hx2`) and updates from the release channel of that name.
+//! It carries every command of the client: the daemon (`watch`,
 //! long-running and `--once`, with the `--local` tee), `tick`, `status`
 //! (`--detailed`), `doctor sync`, `backfill`, `reattribute`, `retry`,
 //! `connect` and `disconnect`, the service (`start`, `stop`, `restart`,
@@ -76,11 +79,12 @@ static BIN_NAME: OnceLock<String> = OnceLock::new();
 
 /// The name this binary goes by, for every message that names the command.
 pub fn bin_name() -> &'static str {
-    BIN_NAME.get().map(|s| s.as_str()).unwrap_or("hx2")
+    BIN_NAME.get().map(|s| s.as_str()).unwrap_or("hx")
 }
 
-/// The name this binary goes by: its own file name (`hx` or `hx2`; the
-/// Windows service build `hx2-svc.exe` goes by `hx2`), else `hx2`.
+/// The name this binary goes by: its own file name (`hx`, or `hx2` for an
+/// install left from the HX2 program; the Windows service build `hx-svc.exe`
+/// goes by `hx`), else `hx`.
 fn binary_name() -> String {
     let from_exe = std::env::current_exe().ok().and_then(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()));
     let from_argv = std::env::args().next().and_then(|a| std::path::Path::new(&a).file_stem().map(|s| s.to_string_lossy().into_owned()));
@@ -90,7 +94,7 @@ fn binary_name() -> String {
             return cand;
         }
     }
-    "hx2".to_string()
+    "hx".to_string()
 }
 
 fn help(name: &str) {

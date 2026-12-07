@@ -8,7 +8,16 @@ on:
 permissions:
   contents: read
 
+env:
+  CARGO_TERM_COLOR: always
+  BUN_VERSION: "1.3.14"
+
 jobs:
+  # The repo ruleset requires a status check named exactly "Typecheck, lint,
+  # and test", so this job keeps that name. It builds the web UI (its build
+  # typechecks it with `tsc -b`), typechecks, lints and tests the scripts, and
+  # builds and tests hx with the web UI embedded, in release mode as the
+  # release builds are.
   checks:
     name: Typecheck, lint, and test
     runs-on: ubuntu-latest
@@ -17,21 +26,16 @@ jobs:
 
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
-          bun-version: "1.3.14"
+          bun-version: ${{ env.BUN_VERSION }}
 
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
-      # ui/ is its own package: install pinned deps, build (which typechecks it
-      # via `tsc -b`), then generate the embed manifest so the root typecheck
-      # below also covers src/ui-assets.gen.ts exactly as a release build sees it.
       - name: Build web UI
         run: |
           cd ui
           bun install --frozen-lockfile
           bun run build
-          cd ..
-          bun run gen:ui
 
       - name: Typecheck
         run: bun run typecheck
@@ -41,21 +45,18 @@ jobs:
       - name: Lint (incl. security rules)
         run: bun run lint
 
-      - name: Test
-        run: bun test
+      - name: Test the scripts
+        run: bun test scripts
 
-  # Windows runs as a SEPARATE job, not a matrix leg of the one above.
-  #
-  # The repo ruleset requires a status check named exactly "Typecheck, lint, and
-  # test". A matrix renames the context to "... (ubuntu-latest)", so the required
-  # check would never report again and every PR — not just this one — would block
-  # forever. A separate job keeps that contract intact and makes Windows additive:
-  # promote it into the ruleset whenever the team wants it blocking.
-  #
-  # Why have it at all: the platform-dependent logic takes `platform` as a
-  # defaulted parameter (pathnorm, windowsServiceBinary, ccdAppDir,
-  # browserCommandFor), so win32 semantics are already covered from Linux. This
-  # catches what that cannot — real path handling, real fs behavior, a real Bun.
+      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+
+      - name: Build and test hx
+        run: cargo test --release --locked
+
+  # Windows runs as a SEPARATE job, not a matrix leg of the one above: a matrix
+  # renames the check to "... (ubuntu-latest)", so the required check would
+  # never report again and every pull request would block.
   windows:
     name: Test (windows-latest)
     runs-on: windows-latest
@@ -64,10 +65,7 @@ jobs:
 
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
-          bun-version: "1.3.14"
-
-      - name: Install dependencies
-        run: bun install --frozen-lockfile
+          bun-version: ${{ env.BUN_VERSION }}
 
       # One retry for the install: on 10-15 a fresh Windows runner failed to
       # extract @esbuild/win32-x64's tarball here ("Fail extracting tarball"),
@@ -78,50 +76,9 @@ jobs:
           cd ui
           bun install --frozen-lockfile || bun install --frozen-lockfile
           bun run build
-          cd ..
-          bun run gen:ui
 
-      - name: Typecheck
-        run: bun run typecheck
+      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
 
-      # Lint stays on the Linux job only: the rules are platform-independent and
-      # running eslint twice buys nothing.
-      - name: Test
-        run: bun test
-
-  # Runs the rendered systemd unit under a real systemd USER manager and checks
-  # that the background limits (Nice, IOSchedulingClass, CPUWeight, Memory*)
-  # actually apply in a user unit, where the cgroup ones depend on which
-  # controllers systemd delegates to the user manager. A separate job, like
-  # the Windows one, so the required check above keeps its name.
-  systemd-user:
-    name: systemd user unit (ubuntu-latest)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
-
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-        with:
-          bun-version: "1.3.14"
-
-      - name: Install dependencies
-        run: bun install --frozen-lockfile
-
-      # A hosted runner has no login session, so no user manager runs for the
-      # runner user. Lingering starts one; systemctl --user reaches it through
-      # $XDG_RUNTIME_DIR/systemd/private.
-      - name: Start a systemd user manager
-        run: |
-          sudo loginctl enable-linger "$(id -un)"
-          runtime="/run/user/$(id -u)"
-          for _ in $(seq 1 50); do
-            [ -S "$runtime/systemd/private" ] && break
-            sleep 0.2
-          done
-          echo "XDG_RUNTIME_DIR=$runtime" >> "$GITHUB_ENV"
-          XDG_RUNTIME_DIR="$runtime" systemctl --user show-environment > /dev/null
-
-      - name: Test the unit under the user manager
-        env:
-          HX_TEST_SYSTEMD_USER: "1"
-        run: bun test src/daemon.systemd-user.test.ts src/daemon.test.ts
+      - name: Build and test hx
+        run: cargo test --release --locked

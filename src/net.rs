@@ -5,11 +5,10 @@
 //! Bun's defaults: `accept: */*`, `accept-encoding: gzip, deflate, br, zstd`,
 //! `connection: keep-alive`, `user-agent: Bun/1.3.14`, plus `content-type`
 //! and `content-length` when there is a body (a POST without one sends
-//! `content-length: 0`). hx2 sends the same headers with one difference the
-//! program decided on 10-16: it names itself, `user-agent: hx2/<version>`, so
-//! the hx and hx2 fleets can be told apart before hx is retired. The
-//! differential harness compares every other header (all but `host`) and
-//! checks that hx2 sends exactly that one.
+//! `content-length: 0`). The Rust client sends the same headers with one
+//! difference: it names itself, `user-agent: hx/<version>` (`hx2/<version>`
+//! while it shipped as hx2, before 79.0.0), so the gateway can tell it from
+//! the TypeScript client, which sends Bun's.
 //!
 //! The transport is the one Bun's fetch gives the client: HTTPS anywhere
 //! (rustls, trusting the Mozilla root store Bun bundles plus the PEM file
@@ -28,9 +27,9 @@ use std::time::Duration;
 use crate::js::{js, lossy, slice};
 use crate::json::{drop_nulls, obj, Json};
 
-/// hx2 names itself to let.ai (the program doc, rule 4, decided 10-16): the
-/// one header that differs from the TypeScript client's `Bun/<version>`.
-pub const USER_AGENT: &str = concat!("hx2/", env!("CARGO_PKG_VERSION"));
+/// hx names itself to let.ai: the one header that differs from the
+/// TypeScript client's `Bun/<version>`.
+pub const USER_AGENT: &str = concat!("hx/", env!("CARGO_PKG_VERSION"));
 
 pub const GATEWAY_TIMEOUT_MS: u64 = 60_000;
 pub const GATEWAY_BATCH_TIMEOUT_MS: u64 = 120_000;
@@ -548,8 +547,8 @@ pub fn request_manual(
 // Bun's fetch, and so the TypeScript client, sends its requests through the
 // proxy the environment names: HTTPS_PROXY for an https URL and HTTP_PROXY for
 // an http one, each also in lower case, except to the hosts NO_PROXY names. On
-// a network that lets traffic out only through a proxy hx works, and hx2, which
-// always connected directly, did not. An https request now goes through the
+// a network that lets traffic out only through a proxy the TypeScript client
+// worked, and the Rust client, which always connected directly, did not. An https request now goes through the
 // proxy's tunnel (`CONNECT host:port`), and an http one is sent to the proxy
 // with its whole URL on the request line, as Bun sends both. A proxy reached
 // over TLS (an `https://` proxy URL) is not used: the request goes directly,

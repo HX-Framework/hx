@@ -1,7 +1,7 @@
 """Checks the release binaries for what the machines that run hx can load.
 
   linux    the newest glibc symbol version a binary needs is at most 2.17,
-           as for hx's own builds (the Bun runtime needs 2.17);
+           the floor hx has always run on;
   windows  the program imports no Visual C++ runtime DLL (vcruntime*,
            msvcp*), which a clean Windows does not have; `-svc` builds are
            windowless (GUI subsystem) and the others console programs.
@@ -101,18 +101,18 @@ def version_key(v):
 
 def main(directory):
     failures = []
-    names = sorted(n for n in os.listdir(directory) if re.fullmatch(r"hx2-(darwin|linux|windows)-[a-z0-9-]+", n))
+    names = sorted(n for n in os.listdir(directory) if re.fullmatch(r"hx-(darwin|linux|windows)-[a-z0-9-]+", n))
     for name in names:
         with open(os.path.join(directory, name), "rb") as f:
             data = f.read()
-        if name.startswith("hx2-linux-"):
+        if name.startswith("hx-linux-"):
             glibc = sorted((v for v in elf_glibc_versions(data) if v.startswith("GLIBC_2.")), key=lambda v: version_key(v[6:]))
             newest = glibc[-1] if glibc else "none"
             ok = not glibc or version_key(newest[6:]) <= GLIBC_FLOOR
             print(f"{name}: {len(data)} bytes, newest glibc symbol {newest} ({' '.join(glibc)})")
             if not ok:
                 failures.append(f"{name} needs {newest}, newer than glibc {'.'.join(map(str, GLIBC_FLOOR))}")
-        elif name.startswith("hx2-windows-"):
+        elif name.startswith("hx-windows-"):
             subsystem, dlls = pe_subsystem_and_imports(data)
             want = GUI if name.endswith("-svc") else CONSOLE
             kind = {CONSOLE: "console", GUI: "windowless"}.get(subsystem, f"subsystem {subsystem}")
@@ -125,7 +125,7 @@ def main(directory):
         else:
             print(f"{name}: {len(data)} bytes")
     if not names:
-        failures.append(f"no hx2 binaries in {directory}")
+        failures.append(f"no hx binaries in {directory}")
     for f in failures:
         print(f"FAIL: {f}")
     sys.exit(1 if failures else 0)

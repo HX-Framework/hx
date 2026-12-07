@@ -14,7 +14,7 @@
 //! that same work instead, so the work beats for itself: the crash-loop
 //! backoff once a second, the Claude Desktop index once per file, and a
 //! network call holds a `NetworkWait` for as long as it blocks. Without that,
-//! hx2 read every such wait of a minute as a freeze. On 2026-10-24 a Mac's
+//! the client read every such wait of a minute as a freeze. On 2026-10-24 a Mac's
 //! daemon was killed three times in ten minutes, each time after it asked the
 //! gateway for a session's route and before it asked for the upload URL, the
 //! stretch in which it refreshes the Claude Desktop index. From then on each

@@ -117,7 +117,7 @@ pub struct Ctx {
 /// and the settings alone (the gate reads no clock), so a pass that pooled
 /// nothing while all three stand still would pool nothing again: the next
 /// tick reuses its snapshot instead of walking every file. The TypeScript
-/// client walks them every tick; how often hx2 looks is its own business,
+/// client walks them every tick; how often this client looks is its own business,
 /// the uploads and the reports are the same. A workflow lane sitting out a
 /// retry backoff bounds the reuse in time (`quiet_until`).
 struct TickCache {

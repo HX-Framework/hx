@@ -927,7 +927,7 @@ mod tests {
     }
 
     fn store(tag: &str, files: &[(&str, Vec<u8>)]) -> Dir {
-        let d = std::env::temp_dir().join(format!("hx2-ldb-{}-{}", tag, std::process::id()));
+        let d = std::env::temp_dir().join(format!("hx-ldb-{}-{}", tag, std::process::id()));
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         for (name, bytes) in files {

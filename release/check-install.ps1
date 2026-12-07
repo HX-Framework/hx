@@ -1,8 +1,8 @@
-# Installs hx2 on Windows the way a person does, `irm … | iex`, from a
+# Installs hx on Windows the way a person does, `irm … | iex`, from a
 # stand-in let.ai on 127.0.0.1 that serves this build (serve.py), checks what
-# install-hx2.ps1 left (both binaries, the user PATH, the Apps & features
+# install.ps1 left (both binaries, the user PATH, the Apps & features
 # entry, config.json), installs again over it, uninstalls and checks that
-# nothing of hx2 is left. First, with nothing published, the installer must say
+# nothing of hx is left. First, with nothing published, the installer must say
 # so, return without closing the window, and install nothing.
 #
 # Usage: check-install.ps1 -ReleaseDir <dir> -Version <x.y.z> -Work <dir> -Engine powershell|pwsh [-ExpectAsset <name>]
@@ -27,7 +27,7 @@ $Work = [IO.Path]::GetFullPath($Work)
 
 $port = 47913
 $base = "http://127.0.0.1:$port"
-$arpKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\hx2'
+$arpKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\hx'
 $py = (Get-Command python -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
 if (-not $py) { throw 'no python on PATH (the workflow sets one up)' }
 
@@ -48,7 +48,7 @@ function Start-StandIn([string[]] $mode) {
   $up = $false
   for ($i = 0; $i -lt 100 -and -not $up; $i++) {
     try {
-      Invoke-WebRequest "$base/install-hx2.ps1" -UseBasicParsing -TimeoutSec 2 | Out-Null
+      Invoke-WebRequest "$base/install.ps1" -UseBasicParsing -TimeoutSec 2 | Out-Null
       $up = $true
     } catch {
       Start-Sleep -Milliseconds 100
@@ -70,7 +70,7 @@ function Stop-StandIn {
 # window. 'after-iex' prints only if the script returned instead of exiting.
 function Invoke-Installer([string] $name) {
   $out = Join-Path $Work "$Engine-$name.out"
-  $cmd = "irm '$base/install-hx2.ps1?channel=build' | iex; 'after-iex'"
+  $cmd = "irm '$base/install.ps1?channel=build' | iex; 'after-iex'"
   & $Engine -NoProfile -ExecutionPolicy Bypass -Command $cmd *> $out
   $code = $LASTEXITCODE
   $text = Get-Content -Raw $out
@@ -88,21 +88,22 @@ try {
   # The architecture the installer sees in this engine picks the build.
   $engineArch = (& $Engine -NoProfile -Command '$env:PROCESSOR_ARCHITECTURE' | Out-String).Trim()
   $arch = if ($engineArch -eq 'ARM64') { 'arm64' } else { 'x64' }
-  $asset = "hx2-windows-$arch"
+  $asset = "hx-windows-$arch"
   Write-Host "engine: $Engine, PROCESSOR_ARCHITECTURE=$engineArch, expecting $asset"
   if ($ExpectAsset -and $ExpectAsset -ne $asset) { Fail "the installer in $Engine picks $asset here, not $ExpectAsset" }
 
   $letDir = Join-Path $env:USERPROFILE '.let'
   $installDir = Join-Path $letDir 'bin'
   $hxDir = Join-Path $letDir 'hx'
-  $hxExe = Join-Path $installDir 'hx2.exe'
-  $svcExe = Join-Path $installDir 'hx2-svc.exe'
+  $hxExe = Join-Path $installDir 'hx.exe'
+  $svcExe = Join-Path $installDir 'hx-svc.exe'
 
-  # What hx uninstall removes on Windows (src/uninstall.ts): both binaries, the
+  # What hx uninstall removes on Windows (src/uninstall.rs): both binaries, the
   # Apps & features entry and the PATH entry, compared as it compares them.
+  # Used to clean up after an earlier run that failed half way.
   function Remove-AsHxUninstallDoes {
     Remove-Item -LiteralPath $hxExe, $svcExe -Force -ErrorAction SilentlyContinue
-    & reg delete 'HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\hx2' /f 2>&1 | Out-Null
+    & reg delete 'HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\hx' /f 2>&1 | Out-Null
     $ps = "`$d='$($installDir.Replace("'", "''"))';" +
       "`$p=[Environment]::GetEnvironmentVariable('Path','User');" +
       "if (`$p) { `$n=(`$p -split ';' | Where-Object { `$_ -and `$_.TrimEnd('\') -ne `$d.TrimEnd('\') }) -join ';';" +
@@ -110,10 +111,10 @@ try {
     & powershell -NoProfile -NonInteractive -Command $ps
   }
 
-  # Each run starts from a machine without hx2: an earlier run that failed
+  # Each run starts from a machine without hx: an earlier run that failed
   # half way is cleaned up first.
   if ((Test-Path $hxExe) -or (Test-Path $svcExe) -or (Test-Path $arpKey) -or (Test-Path $hxDir)) {
-    Write-Host 'hx2 is here from an earlier run; removing it first'
+    Write-Host 'hx is here from an earlier run; removing it first'
     Remove-AsHxUninstallDoes
     Remove-Item -Recurse -Force $hxDir -ErrorAction SilentlyContinue
   }
@@ -122,7 +123,7 @@ try {
   # 1. Nothing published.
   Start-StandIn @('--empty')
   $r = Invoke-Installer 'empty'
-  if ($r.Text -notmatch 'hx2: no hx2 build has been published yet\.') { Fail 'the installer did not say that nothing is published' }
+  if ($r.Text -notmatch 'hx: no hx build has been published yet\.') { Fail 'the installer did not say that nothing is published' }
   if ($r.Text -notmatch 'after-iex') { Fail 'the installer exited the window instead of returning under iex' }
   if (Test-Path $hxExe) { Fail 'the installer installed something with nothing published' }
   Pass 'nothing published: the installer says so, returns and installs nothing'
@@ -132,28 +133,28 @@ try {
   Start-StandIn @('--release', $ReleaseDir)
   $r = Invoke-Installer 'install'
   if ($r.Code -ne 0 -or $r.Text -notmatch 'after-iex') { Fail "the installer failed (exit $($r.Code))" }
-  if ($r.Text -notmatch 'hx2 installed\. Next step:') { Fail 'the installer did not report the install' }
+  if ($r.Text -notmatch 'hx installed\. Next step:') { Fail 'the installer did not report the install' }
   foreach ($exe in @($hxExe, $svcExe)) { if (-not (Test-Path $exe)) { Fail "$exe is missing" } }
-  if ((Get-Subsystem $hxExe) -ne 3) { Fail 'hx2.exe is not a console program' }
-  if ((Get-Subsystem $svcExe) -ne 2) { Fail 'hx2-svc.exe is not windowless' }
-  Pass 'hx2.exe is a console program and hx2-svc.exe is windowless'
-  $want = "hx2 version: $Version"
+  if ((Get-Subsystem $hxExe) -ne 3) { Fail 'hx.exe is not a console program' }
+  if ((Get-Subsystem $svcExe) -ne 2) { Fail 'hx-svc.exe is not windowless' }
+  Pass 'hx.exe is a console program and hx-svc.exe is windowless'
+  $want = "hx version: $Version"
   $got = (& $hxExe --version | Out-String).Trim()
-  if ($got -ne $want) { Fail "hx2.exe --version printed '$got'" }
+  if ($got -ne $want) { Fail "hx.exe --version printed '$got'" }
   $gotSvc = (& $svcExe --version | Out-String).Trim()
-  if ($gotSvc -ne $want) { Fail "hx2-svc.exe --version printed '$gotSvc'" }
-  Pass "hx2 --version: $got (both binaries)"
+  if ($gotSvc -ne $want) { Fail "hx-svc.exe --version printed '$gotSvc'" }
+  Pass "hx --version: $got (both binaries)"
 
   $userPath = [string][Environment]::GetEnvironmentVariable('Path', 'User')
   $entries = @($userPath -split ';' | Where-Object { $_ })
   Write-Host "user PATH entries: $($entries -join ' | ')"
   if (-not ($entries | Where-Object { Same-Path $_ $installDir })) { Fail "$installDir is not on the user PATH" }
-  $fresh = (& powershell -NoProfile -Command '$env:Path = [Environment]::GetEnvironmentVariable(''Path'', ''Machine'') + '';'' + [Environment]::GetEnvironmentVariable(''Path'', ''User''); (Get-Command hx2).Source; hx2 --version' | Out-String).Trim() -split "`r?`n"
-  if (-not (Same-Path $fresh[0] $hxExe) -or $fresh[-1] -ne $want) { Fail "a new window does not find this hx2: $($fresh -join ' / ')" }
-  Pass 'a new window finds hx2 on the PATH'
+  $fresh = (& powershell -NoProfile -Command '$env:Path = [Environment]::GetEnvironmentVariable(''Path'', ''Machine'') + '';'' + [Environment]::GetEnvironmentVariable(''Path'', ''User''); (Get-Command hx).Source; hx --version' | Out-String).Trim() -split "`r?`n"
+  if (-not (Same-Path $fresh[0] $hxExe) -or $fresh[-1] -ne $want) { Fail "a new window does not find this hx: $($fresh -join ' / ')" }
+  Pass 'a new window finds hx on the PATH'
 
   $arp = Get-ItemProperty -Path $arpKey
-  if ($arp.DisplayName -ne 'hx2 (let.ai session mirror)') { Fail "DisplayName is '$($arp.DisplayName)'" }
+  if ($arp.DisplayName -ne 'hx (let.ai session mirror)') { Fail "DisplayName is '$($arp.DisplayName)'" }
   if ($arp.DisplayVersion -ne $Version) { Fail "DisplayVersion is '$($arp.DisplayVersion)', not '$Version'" }
   if ($arp.Publisher -ne 'let.ai') { Fail "Publisher is '$($arp.Publisher)'" }
   if (-not (Same-Path $arp.InstallLocation $installDir)) { Fail "InstallLocation is '$($arp.InstallLocation)'" }
@@ -165,13 +166,13 @@ try {
   Pass 'config.json names the gateway'
   if (-not (Test-Path (Join-Path $hxDir '.acl-v1'))) { Fail '~/.let/hx was not narrowed to its owner (no .acl-v1)' }
   if (-not (Get-Acl $hxDir).AreAccessRulesProtected) { Fail '~/.let/hx still inherits its parent ACL' }
-  Pass '~/.let/hx is narrowed to its owner (hx-home.ts hardenWindowsAcl)'
+  Pass '~/.let/hx is narrowed to its owner (home.rs)'
 
   $lines = @(Get-Content $log | Where-Object { $_ })
   Write-Host ($lines -join "`n")
   $expected = @(
-    'GET /install-hx2.ps1?channel=build 200',
-    'GET /_api/hx-gateway/download/hx2-version?channel=build 200',
+    'GET /install.ps1?channel=build 200',
+    'GET /_api/hx-gateway/download/hx-version?channel=build 200',
     "GET /_api/hx-gateway/download/$asset.gz?channel=build 200",
     "GET /_api/hx-gateway/download/$asset.sha256?channel=build 200",
     "GET /_api/hx-gateway/download/$asset-svc.gz?channel=build 200",
@@ -179,33 +180,27 @@ try {
   )
   foreach ($e in $expected) { if ($lines -notcontains $e) { Fail "not requested: $e" } }
   if ($lines.Count -ne $expected.Count) { Fail 'the installer made requests beyond the five expected' }
-  Pass "the installer fetched hx2-version, $asset and $asset-svc with their checksums on the build channel"
+  Pass "the installer fetched hx-version, $asset and $asset-svc with their checksums on the build channel"
 
   # 3. Install again over the first install: the running-binary handling,
   # parking the old files, must leave one copy of each.
   $r = Invoke-Installer 'reinstall'
-  if ($r.Code -ne 0 -or $r.Text -notmatch 'hx2 installed\. Next step:') { Fail 'installing over an existing install failed' }
+  if ($r.Code -ne 0 -or $r.Text -notmatch 'hx installed\. Next step:') { Fail 'installing over an existing install failed' }
   $got = (& $hxExe --version | Out-String).Trim()
-  if ($got -ne $want) { Fail "after the second install hx2.exe --version printed '$got'" }
+  if ($got -ne $want) { Fail "after the second install hx.exe --version printed '$got'" }
   $parked = @(Get-ChildItem -Path $installDir -Filter '*.old.*' -ErrorAction SilentlyContinue)
   if ($parked.Count -ne 0) { Fail "parked copies left in $installDir" }
   Pass 'installing over an existing install works and leaves no parked copies'
   Stop-StandIn
 
-  # 4. Uninstall. Until hx2 has the command, the check removes what hx
-  # uninstall removes on Windows (src/uninstall.ts): both binaries, the Apps &
-  # features entry and the PATH entry; ~/.let/hx stays without --purge.
+  # 4. Uninstall: both binaries, the Apps & features entry and the PATH entry
+  # go; ~/.let/hx stays without --purge.
   $out = Join-Path $Work "$Engine-uninstall.out"
   & $hxExe uninstall *> $out
   $code = $LASTEXITCODE
   $text = [string](Get-Content -Raw $out)
   Write-Host $text
-  if ($code -eq 64 -and $text -match 'is not available in this build') {
-    Write-Host 'hx2 has no uninstall command in this build; removing what hx uninstall removes'
-    Remove-AsHxUninstallDoes
-  } elseif ($code -ne 0) {
-    Fail "hx2 uninstall exited $code"
-  }
+  if ($code -ne 0) { Fail "hx uninstall exited $code" }
   foreach ($exe in @($hxExe, $svcExe)) { if (Test-Path $exe) { Fail "$exe is still there after the uninstall" } }
   if (Test-Path $arpKey) { Fail 'the Apps & features entry is still there after the uninstall' }
   # The entries must come back as they were. An empty entry (a trailing ';')
@@ -217,14 +212,14 @@ try {
   if (-not (Test-Path (Join-Path $hxDir 'config.json'))) { Fail 'the uninstall removed ~/.let/hx without --purge' }
   Pass 'uninstalled: both binaries, the Apps & features entry and the PATH entry are gone; ~/.let/hx stays'
 
-  # --purge removes ~/.let/hx too; after it no file of hx2's is left, in
+  # --purge removes ~/.let/hx too; after it no file of hx's is left, in
   # ~/.let or among the installer's temporary files.
   Remove-Item -Recurse -Force $hxDir
   $left = @(Get-ChildItem -Path $letDir -Recurse -File -Force -ErrorAction SilentlyContinue)
   if ($left.Count -ne 0) { Fail "files left after the uninstall: $($left.FullName -join ', ')" }
-  $temp = @(Get-ChildItem -Path $env:TEMP -Filter 'hx2-windows-*' -File -ErrorAction SilentlyContinue)
+  $temp = @(Get-ChildItem -Path $env:TEMP -Filter 'hx-windows-*' -File -ErrorAction SilentlyContinue)
   if ($temp.Count -ne 0) { Fail "the installer left temporary files: $($temp.FullName -join ', ')" }
-  Pass 'nothing of hx2 is left in ~/.let or in %TEMP%'
+  Pass 'nothing of hx is left in ~/.let or in %TEMP%'
   Write-Host "all install checks passed for $asset $Version in $Engine"
 } finally {
   Stop-StandIn

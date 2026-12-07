@@ -27,7 +27,7 @@ pub const CHECKPOINT_INTERVAL_MS: f64 = 10.0 * 60_000.0;
 pub const CHECKPOINT_JOURNAL_BYTES: u64 = 4 * 1024 * 1024;
 /// The least time between two coalesced snapshot writes. The TypeScript
 /// client's mutators wait for the queued write, so its upload pool runs at
-/// the pace of its own snapshot rewrites; hx2's mutators do not wait, and this
+/// the pace of its own snapshot rewrites; this client's mutators do not wait, and this
 /// gap bounds how often the writer thread rewrites a multi-megabyte file
 /// while a catch-up changes the state thousands of times a second. The
 /// snapshot on disk is at most this far behind the state in memory, and

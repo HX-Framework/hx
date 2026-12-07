@@ -135,7 +135,7 @@ pub fn load_ui_assets() -> Option<UiAssets> {
         let files: HashMap<String, AssetSource> = UI_ASSETS.iter().map(|(k, v)| (k.to_string(), AssetSource::Embedded(*v))).collect();
         return Some(with_hashes(AssetMode::Embedded, files));
     }
-    let dist = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("ui").join("dist");
+    let dist = Path::new(env!("CARGO_MANIFEST_DIR")).join("ui").join("dist");
     let files = map_dist_dir(&dist);
     if files.contains_key("/index.html") {
         return Some(with_hashes(AssetMode::Disk, files));

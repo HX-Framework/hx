@@ -4,9 +4,9 @@
 //! daemon's check that its installed definition is the current template.
 //!
 //! Every definition is byte-identical to the TypeScript client's apart from
-//! the binary's path, under the same label (`ai.let.hx-vision`): hx and hx2
-//! share one service slot, so only one of them runs at a time. The managed
-//! note inside each file keeps hx's wording for that reason.
+//! the binary's path, under the same label (`ai.let.hx-vision`): the clients
+//! share one service slot (the TypeScript hx, and hx2, the name this client
+//! shipped under before 79.0.0), so only one of them runs at a time.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -28,8 +28,8 @@ const MEMORY_HIGH: &str = "1G";
 const MEMORY_MAX: &str = "2G";
 const MEMORY_SWAP_MAX: &str = "512M";
 
-/// The first line of every definition. It names hx on purpose: the files are
-/// byte-identical between hx and hx2 apart from the binary's path.
+/// The first line of every definition: the same in every client's files,
+/// which differ only in the binary's path.
 const MANAGED_NOTE: &str = "Managed by hx. hx start, hx update and the hx daemon rewrite this file, so local edits do not last.";
 
 /// Whether the shell-hook backend may edit ~/.bashrc and ~/.profile.
@@ -731,7 +731,7 @@ fn hook_stop() -> Result<StopResult, String> {
 // ── Windows / Task Scheduler ────────────────────────────────────────────────
 
 /// The windowless service build the scheduled task runs, beside the CLI
-/// binary (`hx2-svc.exe` next to `hx2.exe`); the CLI binary itself when the
+/// binary (`hx-svc.exe` next to `hx.exe`); the CLI binary itself when the
 /// service build is absent.
 pub fn windows_service_binary(bin_path: &str) -> String {
     let dir = match bin_path.rfind(['\\', '/']) {
@@ -1012,7 +1012,7 @@ pub fn client_of_binary(path: &str) -> Option<&'static str> {
 pub fn slot_other_binary(ops: &DaemonOps) -> Option<String> {
     let bin = ops.slot_binary()?;
     let client = client_of_binary(&bin)?;
-    let mine = client_of_binary(crate::bin_name()).unwrap_or("hx2");
+    let mine = client_of_binary(crate::bin_name()).unwrap_or("hx");
     if client != mine {
         Some(bin)
     } else {
@@ -1021,9 +1021,8 @@ pub fn slot_other_binary(ops: &DaemonOps) -> Option<String> {
 }
 
 /// The other client when the service slot's definition runs it, else None.
-/// Only `start` (and `connect`, which is how a device joins hx2) moves such a
-/// slot; every other command leaves it alone and says so, as hx 77.13.0 does
-/// for a slot that runs hx2.
+/// Only `start` (and `connect`, when it starts the service) moves such a slot;
+/// every other command leaves it alone and says so.
 pub fn slot_runs_other_client(ops: &DaemonOps) -> Option<&'static str> {
     slot_other_binary(ops).and_then(|b| client_of_binary(&b))
 }
@@ -1351,11 +1350,13 @@ mod tests {
     use super::*;
 
     /// The definitions are byte-identical to the TypeScript client's: the
-    /// expected text is the client's own snapshot file.
+    /// expected text is that client's own snapshot file, kept here as it was
+    /// when the client was retired (testdata/service-definitions.snap), since
+    /// a device may still run a definition that client wrote.
     fn snapshot(name: &str) -> String {
         // A Windows checkout may turn the file's line endings into CRLF; the
         // committed file has none of its own.
-        let snap = include_str!("../../src/__snapshots__/daemon.test.ts.snap").replace("\r\n", "\n");
+        let snap = include_str!("testdata/service-definitions.snap").replace("\r\n", "\n");
         let head = format!("exports[`{}`] = `\n\"", name);
         let start = snap.find(&head).expect("snapshot present") + head.len();
         let end = snap[start..].find("\"\n`;").expect("snapshot end") + start;
@@ -1379,29 +1380,12 @@ mod tests {
         assert_eq!(render_task_xml("C:\\Users\\me\\.let\\bin\\hx-svc.exe", "CORP\\me"), snapshot("windows: background priority matches the snapshot 1"));
     }
 
-    /// Against the TypeScript client's own renderings for the same binary,
-    /// under the same HOME (harness/run/service-defs.ts; the CI build job
-    /// sets HX2_TS_SERVICE_DEFS). Skipped without it.
-    #[test]
-    fn definitions_match_the_typescript_client() {
-        let dir = match std::env::var("HX2_TS_SERVICE_DEFS") {
-            Ok(d) => PathBuf::from(d),
-            Err(_) => return,
-        };
-        let read = |n: &str| fs::read_to_string(dir.join(n)).unwrap_or_else(|_| panic!("{} rendered by the TypeScript client", n));
-        let bin = "/home/me/.let/bin/hx2";
-        assert_eq!(render_plist(bin, &daemon_logs()), read("plist"));
-        assert_eq!(render_systemd_unit(bin, &daemon_logs()), read("unit"));
-        assert_eq!(render_bootstrap(bin), read("bootstrap"));
-        assert_eq!(render_task_xml("C:\\Users\\me\\.let\\bin\\hx2-svc.exe", "CORP\\me"), read("task"));
-    }
-
     #[test]
     fn definition_paths_round_trip() {
         let logs = LogPaths { stdout: "/o".to_string(), stderr: "/e".to_string() };
-        assert_eq!(definition_bin_path(ServiceKind::Launchd, &render_plist("/a & b/hx2", &logs)).as_deref(), Some("/a & b/hx2"));
-        assert_eq!(definition_bin_path(ServiceKind::Systemd, &render_systemd_unit("/x/hx2", &logs)).as_deref(), Some("/x/hx2"));
-        assert_eq!(bootstrap_bin_path(&render_bootstrap("/it's/hx2")).as_deref(), Some("/it's/hx2"));
+        assert_eq!(definition_bin_path(ServiceKind::Launchd, &render_plist("/a & b/hx", &logs)).as_deref(), Some("/a & b/hx"));
+        assert_eq!(definition_bin_path(ServiceKind::Systemd, &render_systemd_unit("/x/hx", &logs)).as_deref(), Some("/x/hx"));
+        assert_eq!(bootstrap_bin_path(&render_bootstrap("/it's/hx")).as_deref(), Some("/it's/hx"));
     }
 
     #[test]

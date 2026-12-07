@@ -6,20 +6,11 @@
  * (windowless, so the scheduled task does not park a console window on the
  * desktop at every logon and every supervision tick).
  *
- * Bun's own flag for that, --windows-hide-console, is refused when
- * cross-compiling ("only available when compiling on Windows"). The obvious
- * answer — build the Windows artifacts on a windows-latest runner — does not
- * work either: `bun build --target=bun-windows-x64-baseline` there fails with
- * "Failed to extract executable for 'bun-windows-x64-baseline'", reproducibly.
- * Dropping --target on Windows would compile against the runner's own
- * non-baseline Bun and quietly produce a binary that needs AVX2, which is the
- * opposite of why every other x64 target here is baseline.
- *
- * So: cross-compile both from Linux, where the baseline target demonstrably
- * works, and set the subsystem byte on the service copy afterwards. The
- * subsystem field is precisely what --windows-hide-console sets; a patched
- * binary was verified on Windows 11 running as the scheduled task, with no
- * console window and its logs intact.
+ * Both come from one build: the release workflow (and install-from-source.ps1)
+ * copies the console hx.exe and sets the subsystem byte on the copy, so the two
+ * programs are the same bytes apart from that field. A patched binary was
+ * verified on Windows 11 running as the scheduled task, with no console window
+ * and its logs intact.
  *
  * Signing, when it lands, happens after this in the pipeline, so the signature
  * covers the patched bytes and stays valid.

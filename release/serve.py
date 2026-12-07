@@ -1,8 +1,8 @@
-"""A stand-in for let.ai while the release workflow runs hx2's installers.
+"""A stand-in for let.ai while the release workflow runs hx's installers.
 
-It serves the two installer scripts at /install-hx2.sh and /install-hx2.ps1,
-and the release files at /_api/hx-gateway/download/<asset> the way let.ai's
-download proxy serves a published hx2 build: the same asset allowlist, the
+It serves the two installer scripts at /install.sh and /install.ps1, and the
+release files at /_api/hx-gateway/download/<asset> the way let.ai's download
+proxy serves a published hx build: the same asset allowlist, the
 same content types and headers, a 400 for a name outside the allowlist, and a
 404 for the version file when nothing is published (--empty). Each request is
 appended to --log as one line, `GET <path>?<query> <status>`, for the checks
@@ -18,12 +18,12 @@ import os
 import re
 import threading
 
-# downloads.ts releaseTargetForAsset, the hx2 line.
+# hx-releases.ts releaseTargetForAsset, the hx line.
 ASSET = re.compile(
-    r"^(hx2-(darwin|linux)-(arm64|x64)|hx2-windows-(x64|arm64)(-svc)?)(\.gz|\.sha256|\.sig)?$|^hx2-version$"
+    r"^(hx-(darwin|linux)-(arm64|x64)|hx-windows-(x64|arm64)(-svc)?)(\.gz|\.sha256|\.sig)?$|^hx-version$"
 )
 DOWNLOAD = "/_api/hx-gateway/download/"
-SCRIPTS = ("/install-hx2.sh", "/install-hx2.ps1")
+SCRIPTS = ("/install.sh", "/install.ps1")
 
 
 def make_handler(args, log_lock):
@@ -59,12 +59,12 @@ def make_handler(args, log_lock):
                     f"invalid asset name: {asset}\nexpected: an hx, hx2 or hx-fortress release asset\n".encode(),
                 )
             if args.empty:
-                return self.reply(404, b"hx download proxy: no hx2 build has been published yet.\n")
+                return self.reply(404, b"hx download proxy: no hx build has been published yet.\n")
             file = os.path.join(args.release, asset)
             if not os.path.isfile(file):
                 return self.reply(
                     404,
-                    f"hx download proxy: asset '{asset}' not present in release 'builds/hx2-test'.\n".encode(),
+                    f"hx download proxy: asset '{asset}' not present in release 'builds/hx-test'.\n".encode(),
                 )
             with open(file, "rb") as f:
                 body = f.read()

@@ -1,6 +1,6 @@
 import { describe, it } from "bun:test";
 import assert from "node:assert/strict";
-import { setGuiSubsystem } from "../scripts/pe-subsystem.js";
+import { setGuiSubsystem } from "./pe-subsystem.js";
 
 /** Minimal PE skeleton: MZ header, e_lfanew, PE signature, subsystem field. */
 function fakePe(subsystem: number): Buffer {

@@ -1,11 +1,14 @@
-//! `hx uninstall [--purge]` (src/uninstall.ts): the service, the binary
-//! (`~/.let/bin/<name>`), on Windows the service build, the Apps & features
-//! entry and the PATH entry, and with --purge `~/.let/hx`.
+//! `hx uninstall [--purge]`: the service, the binary (`~/.let/bin/<name>`),
+//! on Windows the service build, the Apps & features entry and the PATH entry,
+//! and with --purge `~/.let/hx`.
 //!
-//! hx and hx2 share `~/.let/bin` and the service slot, so hx2 leaves alone
-//! what belongs to hx: a slot whose definition runs hx is not removed
-//! (unless --purge removes the state it would run on), and on Windows the
-//! PATH entry stays while hx's binary is still in that directory.
+//! An install left from the HX2 program (`~/.let/bin/hx2`, the name this
+//! client shipped under before 79.0.0) shares `~/.let/bin` and the service
+//! slot, so each leaves alone what belongs to the other: a slot whose
+//! definition runs the other client is not removed (unless --purge removes the
+//! state it would run on), and on Windows the PATH entry stays while the other
+//! client's binary is still in that directory. `retire_hx2` removes that
+//! install once hx runs the service.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -64,6 +67,34 @@ fn remove_windows_path_entry() {
         say(&format!("removed {} from PATH (new terminals only)", dir));
     } else {
         say(&format!("warning: could not remove {} from your PATH; remove it by hand", dir));
+    }
+}
+
+/// Remove an install left from the HX2 program, which shipped this client as
+/// `hx2` beside the TypeScript `hx`: `~/.let/bin/hx2`, and on Windows
+/// `hx2.exe`, `hx2-svc.exe` and its Apps & features entry. `hx start` and
+/// `hx connect` call it once the service runs hx, so nothing runs hx2 any
+/// more. The login, the upload state and the PATH entry are shared with hx and
+/// stay.
+pub fn retire_hx2() {
+    if crate::bin_name() != "hx" {
+        return;
+    }
+    let names: &[&str] = if cfg!(windows) { &["hx2.exe", "hx2-svc.exe"] } else { &["hx2"] };
+    let mut removed: Vec<String> = Vec::new();
+    for name in names {
+        let path = bin_dir().join(*name);
+        match remove_binary(&path) {
+            Ok(true) => removed.push(path.to_string_lossy().into_owned()),
+            Ok(false) => {}
+            Err(e) => say(&format!("warning: could not remove {}: {}", path.to_string_lossy(), e)),
+        }
+    }
+    if cfg!(windows) && !removed.is_empty() {
+        let _ = spawn_ignore("reg", &["delete", "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\hx2", "/f"]);
+    }
+    if !removed.is_empty() {
+        say(&format!("Removed hx2 ({}): hx replaces it.", removed.join(", ")));
     }
 }
 

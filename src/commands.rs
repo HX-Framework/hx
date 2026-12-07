@@ -291,7 +291,7 @@ pub fn cmd_status(name: &str, args: &[String]) -> Result<i32, String> {
     let daemon_state = if ops.manager_name != "none" { Some(ops.state()) } else { None };
     if let Some(ds) = &daemon_state {
         // The shared slot may run the other client: the row names it, since
-        // `start` would move the device (hx 77.13.0's row, seen from hx2).
+        // `start` would move the device.
         let other = crate::service::slot_runs_other_client(&ops);
         let who = other.map(|o| format!("{} ", o)).unwrap_or_default();
         let value = match ds.pid {

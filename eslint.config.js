@@ -7,7 +7,7 @@ export default tseslint.config(
     // ui/ is a separate Vite/React app with its own toolchain: typechecked by
     // `tsc -b` during its build, not covered by this config's node/security
     // ruleset (no React plugins here). CodeQL still scans it.
-    ignores: ["dist/**", "node_modules/**", "ui/**", "src/ui-assets.gen.ts"],
+    ignores: ["dist/**", "node_modules/**", "target/**", "ui/**"],
   },
   eslint.configs.recommended,
   ...tseslint.configs.recommended,

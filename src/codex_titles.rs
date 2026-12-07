@@ -210,7 +210,7 @@ mod tests {
     use super::*;
 
     fn home(name: &str) -> String {
-        let dir = std::env::temp_dir().join(format!("hx2-codex-titles-{}-{}", name, std::process::id()));
+        let dir = std::env::temp_dir().join(format!("hx-codex-titles-{}-{}", name, std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir.to_string_lossy().into_owned()

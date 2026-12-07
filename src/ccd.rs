@@ -638,7 +638,7 @@ impl DirTable {
 /// The saved index's bytes for one parse. Where the platform can, they are
 /// the file mapped read-only: its tens of megabytes on a long-lived machine
 /// are then the file's own clean pages, gone the moment the map is, never a
-/// heap buffer the allocator may keep after the load. hx and hx2 replace the
+/// heap buffer the allocator may keep after the load. Every hx client replaces the
 /// file by writing a temporary one and renaming it, never in place, so the
 /// mapped file cannot shrink under the parse.
 enum SavedBytes {
@@ -1475,7 +1475,7 @@ mod tests {
 
     #[test]
     fn the_saved_file_is_read_whole() {
-        let dir = std::env::temp_dir().join(format!("hx2-ccd-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("hx-ccd-test-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let p = dir.join("ccd-index.json");
         fs::write(&p, SAVED).unwrap();

@@ -1,8 +1,9 @@
-//! `hx update` (src/update.ts): the newest binary from the gateway's download
-//! proxy, its SHA-256 checked, swapped in over this binary's path, and the
-//! daemon restarted when it is loaded. hx2 updates from its own channel: the
-//! assets named after the binary (`hx2-version`, `hx2-<os>-<arch>.gz` and
-//! `.sha256`), so a renamed `hx` binary updates from hx's again.
+//! `hx update`: the newest binary from the gateway's download proxy, its
+//! SHA-256 checked, swapped in over this binary's path, and the daemon
+//! restarted when it is loaded. A binary updates from the channel of its own
+//! name: the assets named after it (`hx-version`, `hx-<os>-<arch>.gz` and
+//! `.sha256`). An install left from the HX2 program runs as `hx2` and stays on
+//! hx2's channel until `hx start` replaces it.
 
 use std::fs;
 use std::io::Read;
@@ -45,7 +46,7 @@ pub struct UpdateResult {
     pub daemon_restarted: bool,
     /// The other client when the loaded service runs it (the shared slot):
     /// this binary was updated and the service left alone, since only
-    /// `start` moves a device (hx 77.13.0's `serviceRunsHx2`, seen from hx2).
+    /// `start` moves a device.
     pub service_runs_other: Option<&'static str>,
     pub already_latest: bool,
     pub local_version: String,
@@ -406,7 +407,7 @@ mod tests {
     #[test]
     fn sha_check() {
         let sha = crate::crypto::sha256_hex(b"abc");
-        assert_eq!(assert_sha("hx2-linux-x64", b"abc", &format!("{}  hx2-linux-x64", sha)).unwrap(), sha);
+        assert_eq!(assert_sha("hx-linux-x64", b"abc", &format!("{}  hx-linux-x64", sha)).unwrap(), sha);
         assert!(assert_sha("a", b"abc", "nope").unwrap_err().starts_with("malformed sha256 for a: nope"));
     }
 }

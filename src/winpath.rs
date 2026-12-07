@@ -1,6 +1,6 @@
 //! Node's `path.win32`: the normalize, isAbsolute, join, resolve and relative
 //! the TypeScript client calls through the ambient `path` module on Windows,
-//! so hx2 spells a Windows path exactly as the client does. Pure string
+//! so this client spells a Windows path exactly as that one does. Pure string
 //! functions, ported from Node's lib/path.js: they compile and are tested on
 //! every platform, and only the Windows build calls them.
 #![cfg_attr(not(windows), allow(dead_code))]

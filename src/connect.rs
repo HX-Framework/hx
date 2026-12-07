@@ -427,11 +427,10 @@ pub fn report_started(ops: &DaemonOps, ds: &DaemonState, consent: Consent) {
 
 /// `autoStartDaemon`: bring up, or kick, the background mirror after a connect.
 ///
-/// hx2 differs from the TypeScript client in one place, decided by the HX2
-/// program for the shared service slot: when the slot's definition runs hx,
-/// a connect moves it to hx2 (installs this binary's definition), which is
-/// how a device joins hx2 (`install-hx2.sh` ends with `hx2 connect`). An
-/// hx-only device never reaches that branch.
+/// One difference from the TypeScript client, decided by the HX2 program for
+/// the shared service slot: when the slot's definition runs the other client,
+/// a connect moves it to this one (installs this binary's definition). Once
+/// the service runs hx, what is left of an hx2 install is removed.
 pub fn auto_start_daemon(args: &[String], token_refreshed: bool) {
     let name = crate::bin_name();
     let bin_path = exec_path();
@@ -474,11 +473,15 @@ pub fn auto_start_daemon(args: &[String], token_refreshed: bool) {
         }
         Ok(())
     };
-    if let Err(msg) = attempt() {
-        say("");
-        say("note: could not (re)start the background service:");
-        say(&format!("  {}", msg));
-        say(&format!("fix that and run `{} start`, or run `{} watch` to mirror in this terminal.", name, name));
+    match attempt() {
+        // The service runs hx now: an install left from hx2 has nothing to run.
+        Ok(()) => crate::uninstall::retire_hx2(),
+        Err(msg) => {
+            say("");
+            say("note: could not (re)start the background service:");
+            say(&format!("  {}", msg));
+            say(&format!("fix that and run `{} start`, or run `{} watch` to mirror in this terminal.", name, name));
+        }
     }
 }
 
@@ -631,7 +634,7 @@ pub fn cmd_disconnect(args: &[String]) -> Result<i32, String> {
 /// `hx start`: install and run the background service. When the shared slot
 /// runs the other client, this is the command that moves the device: the
 /// other client is stopped first, so a container's running supervisor is
-/// replaced too.
+/// replaced too. Then what is left of an hx2 install is removed.
 pub fn cmd_start(name: &str, args: &[String]) -> Result<i32, String> {
     ensure_config(name);
     let ops = get_daemon_ops();
@@ -648,6 +651,8 @@ pub fn cmd_start(name: &str, args: &[String]) -> Result<i32, String> {
     report_started(&ops, &ds, consent);
     say(&format!("logs:   {} logs", name));
     say(&format!("status: {} status", name));
+    // The service runs hx now: an install left from hx2 has nothing to run.
+    crate::uninstall::retire_hx2();
     Ok(0)
 }
 

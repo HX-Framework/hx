@@ -1,9 +1,8 @@
-// Embeds the built web UI (ui/dist) into the binary, the way
-// scripts/gen-ui-assets.ts embeds it into the TypeScript client: one entry per
-// file, keyed by its URL path. `hx ui` serves the React app as built, so the
-// hx2 build runs `bun run build` in ui/ first (.github/workflows/differential.yml).
-// Without ui/dist the table is empty and `hx2 ui` falls back to serving the
-// source checkout's ui/dist from disk, as the TypeScript client does.
+// Embeds the built web UI (ui/dist) into the binary: one entry per file, keyed
+// by its URL path. `hx ui` serves the React app as built, so a release build
+// runs `bun run build` in ui/ first (.github/workflows/release.yml, and
+// install-from-source.sh). Without ui/dist the table is empty and `hx ui` falls
+// back to serving the source checkout's ui/dist from disk.
 
 use std::env;
 use std::fs;
@@ -26,7 +25,7 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
 
 fn main() {
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
-    let dist = manifest.join("..").join("ui").join("dist");
+    let dist = manifest.join("ui").join("dist");
     println!("cargo:rerun-if-changed={}", dist.display());
     println!("cargo:rerun-if-changed=build.rs");
     let mut files: Vec<PathBuf> = Vec::new();

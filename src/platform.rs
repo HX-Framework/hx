@@ -223,7 +223,7 @@ mod tests {
 
     #[test]
     fn tells_a_directory_from_a_file() {
-        let dir = std::env::temp_dir().join(format!("hx2-platform-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("hx-platform-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("create the test directory");
         let e = std::fs::read_to_string(&dir).expect_err("reading a directory fails");
         assert!(is_dir_read_error(&e, &dir));

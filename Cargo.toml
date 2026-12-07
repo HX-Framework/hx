@@ -1,15 +1,15 @@
 [package]
-name = "hx2"
-version = "78.1.0"
+name = "hx"
+version = "79.0.0"
 edition = "2021"
 rust-version = "1.80"
 publish = false
-description = "hx2: the hx client, ported to Rust as an exact copy of the TypeScript client (HX2 program, M3 to M5)"
+description = "hx: the let.ai session mirror for Claude Code and Codex"
 license = "MIT"
 build = "build.rs"
 
 [[bin]]
-name = "hx2"
+name = "hx"
 path = "src/main.rs"
 
 [dependencies]
