@@ -1,5 +1,0 @@
-exit 2
---- stdout
-Not connected. Run `hx connect` first.
-
---- stderr
