@@ -336,34 +336,92 @@ pub fn repo_slug_from_encoded_cwd(cwd: &str) -> Option<String> {
     None
 }
 
+/// What one folder's `.git` said: nothing there (look in the parent), or the
+/// answer for every working folder below it.
+#[derive(Clone, Debug, PartialEq)]
+enum GitProbe {
+    Absent,
+    Found(Option<String>),
+}
+
+/// How long a folder's `.git` answer is kept. A repository cloned into a
+/// folder, or one whose origin changes, is seen once its answer lapses.
+const GIT_PROBE_KEEP_MS: f64 = 5.0 * 60_000.0;
+/// The most folders kept; past it the memo starts over.
+const GIT_PROBE_MAX: usize = 100_000;
+
+/// The `.git` answers of the folders walked lately, with when each was read.
+///
+/// Many session files share a working folder, and every folder walked shares
+/// its parents with its siblings, so one answer serves them all. It matters
+/// most on a Mac, where `/home` is an automount point: a session that ran on
+/// another machine under `/home/...` costs a round trip to the automounter for
+/// each folder looked at (about 9 ms), and a first pass over a machine's whole
+/// history walked thousands of them, several times each.
+fn git_probe_memo() -> std::sync::MutexGuard<'static, std::collections::HashMap<String, (GitProbe, f64)>> {
+    static MEMO: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, (GitProbe, f64)>>> = std::sync::OnceLock::new();
+    MEMO.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new())).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Forget every folder's `.git` answer: the next walk reads the disk again.
+pub fn forget_git_probes() {
+    git_probe_memo().clear();
+}
+
+/// Read `<dir>/.git`: a directory's config, a worktree's `gitdir:` pointer, or
+/// nothing that names a repository.
+fn probe_git_dir(dir: &str) -> GitProbe {
+    let git_path = join(dir, ".git");
+    let pointer: Option<String> = match fs::read_to_string(&git_path) {
+        Ok(p) => Some(p),
+        Err(e) => {
+            if crate::platform::is_dir_read_error(&e, Path::new(&git_path)) {
+                return GitProbe::Found(read_origin_slug(&join(&git_path, "config")));
+            }
+            None
+        }
+    };
+    if let Some(pointer) = pointer {
+        let target = pointer
+            .lines()
+            .find_map(|l| l.strip_prefix("gitdir:").map(|t| t.trim().to_string()));
+        if let Some(target) = target {
+            let gitdir = if crate::fsutil::is_absolute(&target) { target } else { resolve(dir, &target) };
+            let mut config_path = join(&gitdir, "config");
+            if fs::metadata(&config_path).is_err() {
+                if let Ok(common) = fs::read_to_string(join(&gitdir, "commondir")) {
+                    config_path = join(&resolve(&gitdir, common.trim()), "config");
+                }
+            }
+            return GitProbe::Found(read_origin_slug(&config_path));
+        }
+    }
+    GitProbe::Absent
+}
+
+/// `probe_git_dir`, answered from the memo while its answer is fresh.
+fn probe_git_dir_kept(dir: &str, now: f64) -> GitProbe {
+    if let Some((probe, at)) = git_probe_memo().get(dir) {
+        if now - *at < GIT_PROBE_KEEP_MS {
+            return probe.clone();
+        }
+    }
+    let probe = probe_git_dir(dir);
+    let mut memo = git_probe_memo();
+    if memo.len() >= GIT_PROBE_MAX {
+        memo.clear();
+    }
+    memo.insert(dir.to_string(), (probe.clone(), now));
+    probe
+}
+
 /// From a session's cwd, walk up to the nearest `.git` and read its origin slug.
 pub fn detect_repo_slug(start_dir: &str) -> Option<String> {
+    let now = crate::fsutil::now_ms();
     let mut dir = start_dir.to_string();
     for _ in 0..40 {
-        let git_path = join(&dir, ".git");
-        let pointer: Option<String> = match fs::read_to_string(&git_path) {
-            Ok(p) => Some(p),
-            Err(e) => {
-                if crate::platform::is_dir_read_error(&e, Path::new(&git_path)) {
-                    return read_origin_slug(&join(&git_path, "config"));
-                }
-                None
-            }
-        };
-        if let Some(pointer) = pointer {
-            let target = pointer
-                .lines()
-                .find_map(|l| l.strip_prefix("gitdir:").map(|t| t.trim().to_string()));
-            if let Some(target) = target {
-                let gitdir = if crate::fsutil::is_absolute(&target) { target } else { resolve(&dir, &target) };
-                let mut config_path = join(&gitdir, "config");
-                if fs::metadata(&config_path).is_err() {
-                    if let Ok(common) = fs::read_to_string(join(&gitdir, "commondir")) {
-                        config_path = join(&resolve(&gitdir, common.trim()), "config");
-                    }
-                }
-                return read_origin_slug(&config_path);
-            }
+        if let GitProbe::Found(slug) = probe_git_dir_kept(&dir, now) {
+            return slug;
         }
         let parent = match Path::new(&dir).parent() {
             Some(p) => p.to_string_lossy().into_owned(),
@@ -729,4 +787,63 @@ pub fn discover_claude_children(roots: &[DataRoot], max_age_ms: Option<f64>, now
         }
     }
     (children, runs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The memo is the process's: a test that reads what it kept, or that
+    /// forgets it, runs alone among these.
+    static MEMO_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// A repository with an origin on GitHub, and a working folder two levels
+    /// below it. Each test has a folder of its own.
+    fn repo(name: &str) -> (std::path::PathBuf, String) {
+        let root = std::env::temp_dir().join(format!("hx-git-probe-{}-{}", name, crate::crypto::random_uuid()));
+        let git = root.join(".git");
+        fs::create_dir_all(&git).unwrap();
+        fs::write(git.join("config"), "[core]\n\tbare = false\n[remote \"origin\"]\n\turl = https://github.com/acme/widgets.git\n").unwrap();
+        let work = root.join("app").join("src");
+        fs::create_dir_all(&work).unwrap();
+        (root, work.to_string_lossy().into_owned())
+    }
+
+    #[test]
+    fn a_working_folder_finds_the_repository_above_it() {
+        let (root, work) = repo("finds");
+        assert_eq!(detect_repo_slug(&work).as_deref(), Some("acme/widgets"));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_walked_folder_is_answered_from_the_memo_until_forgotten() {
+        let _alone = MEMO_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let (root, work) = repo("kept");
+        assert_eq!(detect_repo_slug(&work).as_deref(), Some("acme/widgets"));
+        // The disk changes, and the kept answers still stand: no folder is read again.
+        fs::remove_dir_all(root.join(".git")).unwrap();
+        assert_eq!(detect_repo_slug(&work).as_deref(), Some("acme/widgets"));
+        let sibling = root.join("app").join("tests");
+        fs::create_dir_all(&sibling).unwrap();
+        assert_eq!(detect_repo_slug(&sibling.to_string_lossy()).as_deref(), Some("acme/widgets"), "a sibling shares its parents' answers");
+        // Forgotten, the walk reads the disk again and finds no repository.
+        forget_git_probes();
+        assert_eq!(detect_repo_slug(&work), None);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_lapsed_answer_is_read_again() {
+        let _alone = MEMO_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let (root, work) = repo("lapsed");
+        let dir = root.to_string_lossy().into_owned();
+        let now = crate::fsutil::now_ms();
+        assert_eq!(probe_git_dir_kept(&dir, now), GitProbe::Found(Some("acme/widgets".to_string())));
+        fs::remove_dir_all(root.join(".git")).unwrap();
+        assert_eq!(probe_git_dir_kept(&dir, now + 1_000.0), GitProbe::Found(Some("acme/widgets".to_string())));
+        assert_eq!(probe_git_dir_kept(&dir, now + GIT_PROBE_KEEP_MS + 1.0), GitProbe::Absent);
+        let _ = work;
+        let _ = fs::remove_dir_all(root);
+    }
 }
