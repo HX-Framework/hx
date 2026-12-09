@@ -875,7 +875,12 @@ mod windows_tests {
         let public = key.public_key_der().unwrap();
         assert_eq!(public.len(), 91);
         assert_eq!(&public[..26], &P256_SPKI_PREFIX[..]);
-        assert_eq!(spki_from_ecc_public_blob(&export_key(&key.key, "PUBLICBLOB").unwrap()).unwrap(), public);
+        // The generic public blob, which hx falls back on, says the same. The
+        // software key service exports it; a TPM's provider need not.
+        match export_key(&key.key, "PUBLICBLOB") {
+            Ok(blob) => assert_eq!(spki_from_ecc_public_blob(&blob).unwrap(), public),
+            Err(status) => assert_ne!(provider, SOFTWARE_PROVIDER, "PUBLICBLOB: 0x{:08X}", status),
+        }
 
         // Not exportable: the private key never comes out.
         if let Some(policy) = export_policy(&key) {
