@@ -14,6 +14,7 @@ pub struct LaptopFacts {
     pub os: &'static str, // "macos" | "windows" | "linux"
     pub version: String,
     pub build: Option<String>,
+    pub edition: Option<String>, // Windows only: "Home" | "Pro" | "Enterprise" | "Education"
     pub distro: Option<String>,
     pub distro_version: Option<String>,
     pub disk_encrypted: Option<bool>, // None: hx cannot tell
@@ -36,6 +37,7 @@ pub fn read_laptop_facts() -> LaptopFacts {
         os: this_os(),
         version: String::new(),
         build: None,
+        edition: None,
         distro: None,
         distro_version: None,
         disk_encrypted: None,
@@ -45,13 +47,14 @@ pub fn read_laptop_facts() -> LaptopFacts {
 
 impl LaptopFacts {
     /// The JSON let.ai reads:
-    /// `{ "name", "os", "version", "build", "distro", "distroVersion", "diskEncrypted", "encryption" }`.
+    /// `{ "name", "os", "version", "build", "edition", "distro", "distroVersion", "diskEncrypted", "encryption" }`.
     pub fn to_json(&self) -> String {
         obj(vec![
             ("name", Json::str(&self.name)),
             ("os", Json::str(self.os)),
             ("version", Json::str(&self.version)),
             ("build", Json::opt_str(self.build.as_deref())),
+            ("edition", Json::opt_str(self.edition.as_deref())),
             ("distro", Json::opt_str(self.distro.as_deref())),
             ("distroVersion", Json::opt_str(self.distro_version.as_deref())),
             ("diskEncrypted", self.disk_encrypted.map(Json::Bool).unwrap_or(Json::Null)),
@@ -72,6 +75,7 @@ mod tests {
             os: "macos",
             version: "15.2".to_string(),
             build: Some("24C101".to_string()),
+            edition: None,
             distro: None,
             distro_version: None,
             disk_encrypted: Some(true),
@@ -79,7 +83,7 @@ mod tests {
         };
         assert_eq!(
             facts.to_json(),
-            "{\"name\":\"Ada's MacBook Pro\",\"os\":\"macos\",\"version\":\"15.2\",\"build\":\"24C101\",\"distro\":null,\"distroVersion\":null,\"diskEncrypted\":true,\"encryption\":\"FileVault\"}"
+            "{\"name\":\"Ada's MacBook Pro\",\"os\":\"macos\",\"version\":\"15.2\",\"build\":\"24C101\",\"edition\":null,\"distro\":null,\"distroVersion\":null,\"diskEncrypted\":true,\"encryption\":\"FileVault\"}"
         );
     }
 

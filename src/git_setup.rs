@@ -257,7 +257,14 @@ fn os_words(facts: &LaptopFacts) -> String {
     let named = |label: &str, version: &str| if version.is_empty() { label.to_string() } else { format!("{} {}", label, version) };
     match facts.os {
         "macos" => named("macOS", &facts.version),
-        "windows" => named("Windows", &facts.version),
+        "windows" => match facts.edition.as_deref().filter(|e| !e.is_empty()) {
+            // `11 24H2` and `Pro` read as `Windows 11 Pro 24H2`.
+            Some(e) => match facts.version.split_once(' ') {
+                Some((major, release)) => format!("Windows {} {} {}", major, e, release),
+                None => named(&format!("Windows {}", facts.version).trim_end().to_string(), e),
+            },
+            None => named("Windows", &facts.version),
+        },
         _ => match facts.distro.as_deref().filter(|d| !d.is_empty()) {
             Some(d) => named(&distro_name(d), facts.distro_version.as_deref().unwrap_or("")),
             None => named("Linux", &facts.version),
@@ -635,6 +642,7 @@ pub mod tests {
             os: "macos",
             version: "15.2".to_string(),
             build: Some("24C101".to_string()),
+            edition: None,
             distro: None,
             distro_version: None,
             disk_encrypted: encrypted,
@@ -926,6 +934,9 @@ pub mod tests {
         f.version = "11 24H2".to_string();
         f.encryption = Some("BitLocker".to_string());
         assert_eq!(checks_words(&f), "disk encrypted (BitLocker), Windows 11 24H2");
+        f.edition = Some("Pro".to_string());
+        assert_eq!(checks_words(&f), "disk encrypted (BitLocker), Windows 11 Pro 24H2");
+        f.edition = None;
         f.os = "linux";
         f.distro = Some("ubuntu".to_string());
         f.distro_version = Some("24.04".to_string());
