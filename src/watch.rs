@@ -882,6 +882,23 @@ pub struct TickResult {
     pub snapshot: SyncSnapshot,
 }
 
+/// The pass's files with the ones that failed and whose retry time has come
+/// first, in their own order; every other file keeps its place behind them.
+fn retries_first(files: Vec<DiscoveredFile>, state: &Json, now: f64) -> Vec<DiscoveredFile> {
+    let (mut due, rest): (Vec<DiscoveredFile>, Vec<DiscoveredFile>) = files
+        .into_iter()
+        .partition(|f| state.get("files").and_then(|m| m.get(&f.path)).map(|fs| retry_due(fs, now)).unwrap_or(false));
+    due.extend(rest);
+    due
+}
+
+/// Did this file fail (a session a vault holds, or an upload that failed), and
+/// has its retry time come?
+fn retry_due(fs: &Json, now: f64) -> bool {
+    let failed = fs.get("skipReason").map(|v| v.truthy()).unwrap_or(false) || fs.get("consecutiveFailures").is_some();
+    failed && fs.get_f64("nextAttemptAtMs").map(|next| next <= now).unwrap_or(true)
+}
+
 pub fn tick_once(ctx: &Ctx, opts: &WatchOptions, on_progress: &(dyn Fn(SyncSnapshot) + Sync)) -> Result<TickResult, String> {
     let settings = read_settings();
     let roots = resolve_data_roots(&settings);
@@ -1060,6 +1077,10 @@ pub fn tick_once(ctx: &Ctx, opts: &WatchOptions, on_progress: &(dyn Fn(SyncSnaps
             Ok(did) => {
                 if did {
                     uploaded.fetch_add(1, Ordering::SeqCst);
+                    // An upload went through, so the gateway is up: the 5xx
+                    // answers seen so far no longer add up to an outage that
+                    // should pause the pass.
+                    gateway_unavailable_files.lock().unwrap_or_else(|e| e.into_inner()).clear();
                 } else if pending.is_some() {
                     if let Some(after) = ctx.store.file(&f.path) {
                         if after.get("lastKnownSize").is_some() && fs_min_offset(&after) < f.size as f64 {
@@ -1160,6 +1181,12 @@ pub fn tick_once(ctx: &Ctx, opts: &WatchOptions, on_progress: &(dyn Fn(SyncSnaps
                 .collect()
         })
     };
+    // A file whose retry time has come goes first. A pass can end before its
+    // last file (two gateway errors pause it, a restart cuts it, a large
+    // backlog takes hours), and a parked file at the back of the order was
+    // never reached again: on 2026-12-09 hx's own retry of 136 sessions held
+    // by a two-minute vault outage waited 16 hours.
+    let pooled = ctx.store.read(|state| retries_first(pooled, state, now_ms()));
     let first_error: Mutex<Option<String>> = Mutex::new(None);
     let last_progress = Mutex::new(now_ms());
     let worker = |f: &DiscoveredFile| -> bool {
@@ -1978,4 +2005,37 @@ pub fn start_watch(ctx: Arc<Ctx>, opts: WatchOptions, hooks: Option<DaemonHooks>
     save_ccd_index_if_changed(now_ms(), true);
     ctx.store.disarm_coalesced();
     ctx.store.drain();
+}
+
+#[cfg(test)]
+mod retry_order_tests {
+    use super::*;
+
+    fn file(path: &str) -> DiscoveredFile {
+        DiscoveredFile { path: path.to_string(), size: 100, mtime_ms: 0.0, source: "claude", root_dir: "/r".to_string() }
+    }
+
+    #[test]
+    fn a_file_whose_retry_time_came_goes_before_newer_work() {
+        let state = Json::parse(
+            r#"{"files":{
+                "/new.jsonl":{"sessionId":"a"},
+                "/held.jsonl":{"sessionId":"b","skipReason":"vault_offline","consecutiveFailures":1,"nextAttemptAtMs":1000},
+                "/waiting.jsonl":{"sessionId":"c","skipReason":"vault_offline","consecutiveFailures":1,"nextAttemptAtMs":9000},
+                "/failed.jsonl":{"sessionId":"d","consecutiveFailures":2,"nextAttemptAtMs":500},
+                "/released.jsonl":{"sessionId":"e","skipReason":"vault_offline"}
+            }}"#,
+        )
+        .unwrap();
+        let files = vec![file("/new.jsonl"), file("/waiting.jsonl"), file("/held.jsonl"), file("/unseen.jsonl"), file("/failed.jsonl"), file("/released.jsonl")];
+        let order: Vec<String> = retries_first(files, &state, 5000.0).into_iter().map(|f| f.path).collect();
+        assert_eq!(order, vec!["/held.jsonl", "/failed.jsonl", "/released.jsonl", "/new.jsonl", "/waiting.jsonl", "/unseen.jsonl"]);
+    }
+
+    #[test]
+    fn a_file_still_waiting_out_its_backoff_keeps_its_place() {
+        let state = Json::parse(r#"{"files":{"/a.jsonl":{"sessionId":"a"},"/b.jsonl":{"sessionId":"b","consecutiveFailures":3,"nextAttemptAtMs":7000}}}"#).unwrap();
+        let order: Vec<String> = retries_first(vec![file("/a.jsonl"), file("/b.jsonl")], &state, 6999.0).into_iter().map(|f| f.path).collect();
+        assert_eq!(order, vec!["/a.jsonl", "/b.jsonl"]);
+    }
 }

@@ -94,8 +94,16 @@ impl HxHttpError {
         self.status == 429 || self.status >= 500
     }
 
-    /// The per-session hold a 503 names, if any.
+    /// The per-session hold a 503 names, if any. Two 500s mean the same: the
+    /// gateway answers 500 while the session vault's tunnel is down
+    /// ("vault_disconnected") or its session vault module has not started yet
+    /// ("Module not running: session_vault"), as after a Fortress restart.
+    /// Read as the whole gateway being down, two of them paused a pass, so
+    /// the files behind them waited for the next one.
     pub fn vault_block_reason(&self) -> Option<&'static str> {
+        if self.status == 500 && (self.message.contains("vault_disconnected") || self.message.contains("Module not running: session_vault")) {
+            return Some("vault_offline");
+        }
         if self.status != 503 {
             return None;
         }
@@ -1782,6 +1790,18 @@ mod tests {
             }
             other => panic!("expected the held vault, got {:?}", other.map(|j| j.stringify())),
         }
+    }
+
+    #[test]
+    fn the_vaults_own_500s_hold_the_session_and_leave_the_gateway_up() {
+        let answer = |message: &str| format!("append-url failed: 500 {{\"statusCode\":500,\"error\":\"Internal Server Error\",\"message\":\"{}\"}}", message);
+        let tunnel_down = HxHttpError::new(500, answer("vault_disconnected"), None);
+        assert_eq!(tunnel_down.vault_block_reason(), Some("vault_offline"));
+        let not_started = HxHttpError::new(500, answer("Module not running: session_vault"), None);
+        assert!(not_started.vault_offline());
+        let other = HxHttpError::new(500, answer("database is down"), None);
+        assert!(other.server_unavailable());
+        assert!(!other.vault_offline(), "any other 500 is still the gateway's");
     }
 
     #[test]
