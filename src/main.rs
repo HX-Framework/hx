@@ -34,6 +34,15 @@ mod home;
 mod js;
 mod jscan;
 mod json;
+mod laptop_key;
+#[cfg(target_os = "linux")]
+mod laptop_key_linux;
+#[cfg(target_os = "macos")]
+mod laptop_key_macos;
+// The Windows file also builds for the tests on every platform: its
+// conversions are checked there, and its calls into Windows only on Windows.
+#[cfg(any(windows, test))]
+mod laptop_key_windows;
 mod ledger;
 mod logger;
 mod logs;
