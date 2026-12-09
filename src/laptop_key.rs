@@ -41,7 +41,7 @@ pub fn open_laptop_key(create: bool) -> Result<Box<dyn LaptopKey>, String> {
     #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
     {
         let _ = create;
-        Err("this laptop has no chip hx can use yet".to_string())
+        Err("this laptop has no chip hx can use".to_string())
     }
 }
 
