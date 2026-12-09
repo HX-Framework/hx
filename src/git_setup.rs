@@ -28,7 +28,7 @@ use crate::commands::{flag, has_flag};
 use crate::laptop_facts::{read_laptop_facts, LaptopFacts};
 use crate::laptop_key::{delete_laptop_key, open_laptop_key, LaptopKey};
 use crate::logger::say;
-use crate::work_locally::{door_origin, read_saved, read_status, register_key, remove_key, remove_saved, write_saved, Lane, Saved, DOOR};
+use crate::work_locally::{door_origin, read_saved, read_status, register_key, remove_key, remove_saved, write_saved, KeyRemoved, Lane, Saved, DOOR};
 
 /// The identity file the includeIf names, as git expands it.
 pub const IDENTITY_PATH: &str = "~/.config/hx/git-identity";
@@ -426,7 +426,9 @@ pub fn remove_everything(
             Err(why) => Err(why.to_string()),
         };
         lines.push(match told {
-            Ok(()) => "let.ai revoked this laptop's key and ended its Allows.".to_string(),
+            Ok(KeyRemoved::Revoked) => "let.ai revoked this laptop's key and ended its Allows.".to_string(),
+            // let.ai holds no such key for this connection: nothing stays listed there.
+            Ok(KeyRemoved::NotHeld(words)) => format!("let.ai answered: {}", words),
             Err(why) => format!("{} This laptop's key stays listed at let.ai until someone presses Disconnect in Settings \u{203a} Devices.", why),
         });
     }
@@ -790,6 +792,42 @@ pub mod tests {
         set_up(&sb);
         let (lines, _) = remove_everything(&sb.git, DOOR, Err("This laptop is not connected to let.ai."), Some(&saved_at(&closed)), None, &delete).unwrap();
         assert!(lines[0].starts_with("This laptop is not connected to let.ai. This laptop's key stays listed"), "{}", lines[0]);
+        // A let.ai with no such route answers 404 in no words of its own: it was not told either.
+        set_up(&sb);
+        let old = stand_in::start("device-token", None, |_, _| {
+            (404, "{\"message\":\"Route POST:/api/hx-gateway/git/key/remove not found\",\"error\":\"Not Found\",\"statusCode\":404}".to_string())
+        });
+        let lane = Lane { gateway: old.url.clone(), token: "device-token".into(), local: false };
+        let (lines, _) = remove_everything(&sb.git, DOOR, Ok(&lane), Some(&saved_at(&old.url)), None, &delete).unwrap();
+        assert_eq!(lines[0], "This let.ai cannot revoke a key yet. This laptop's key stays listed at let.ai until someone presses Disconnect in Settings \u{203a} Devices.");
+    }
+
+    #[test]
+    fn remove_shows_let_ai_s_own_words_when_it_holds_no_such_key() {
+        if usable_git().is_none() {
+            return;
+        }
+        let sb = Sandbox::new("remove-not-held");
+        set_up(&sb);
+        // let.ai answered, so nothing stays listed there: its sentence stands alone.
+        let letai = stand_in::start("device-token", None, |_, _| (404, "{\"error\":\"This laptop has no such key for code on let.ai.\"}".to_string()));
+        let lane = Lane { gateway: letai.url.clone(), token: "device-token".into(), local: false };
+        let deleted = std::cell::Cell::new(false);
+        let delete = || {
+            deleted.set(true);
+            Ok(())
+        };
+        let (lines, failed) = remove_everything(&sb.git, DOOR, Ok(&lane), Some(&saved_at(&letai.url)), None, &delete).unwrap();
+        assert_eq!(
+            lines,
+            vec![
+                "let.ai answered: This laptop has no such key for code on let.ai.",
+                "The key for code is deleted from this Mac's Secure Enclave.",
+                "git no longer asks hx for a password at https://git.let.ai.",
+            ]
+        );
+        assert!(deleted.get() && !failed);
+        assert_eq!(sb.global_config(), "");
     }
 
     #[test]

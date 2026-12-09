@@ -217,25 +217,38 @@ pub fn register_key(lane: &Lane, key: &dyn LaptopKey, facts_json: &str) -> Resul
 
 // ── POST /git/key/remove ────────────────────────────────────────────────────
 
+/// What `POST /git/key/remove` came to.
+#[derive(Debug, PartialEq)]
+pub enum KeyRemoved {
+    /// let.ai revoked the key and ended its Allows.
+    Revoked,
+    /// let.ai holds no such key for this laptop's connection, so nothing was
+    /// left to revoke there: its own sentence.
+    NotHeld(String),
+}
+
 /// `POST /git/key/remove`: let.ai revokes the key and ends its Allows. It
 /// carries the device's bearer alone, with no signature, since the key may
-/// already be gone. Err is one sentence on why let.ai was not told.
-pub fn remove_key(lane: &Lane, key_id: &str) -> Result<(), String> {
+/// already be gone. A 404 with let.ai's own sentence says it holds no such
+/// key for this connection; a 404 without one is a let.ai with no such
+/// route. Err is one sentence on why let.ai was not told.
+pub fn remove_key(lane: &Lane, key_id: &str) -> Result<KeyRemoved, String> {
     assert_secure_fetch_url(&lane.gateway, "git key remove").map_err(|e| e.message())?;
     let body = obj(vec![("keyId", Json::str(key_id))]).stringify();
     let headers: Vec<(&str, String)> = vec![("authorization", format!("Bearer {}", lane.token)), ("content-type", "application/json".to_string())];
     let res = request("git key remove", "POST", &format!("{}/git/key/remove", lane.gateway), &headers, Some(body.as_bytes()), TIMEOUT_MS)
         .map_err(|_| "let.ai did not answer.".to_string())?;
     if !res.ok() {
-        return Err(match said_sentence(&res) {
-            Some(words) => format!("let.ai answered: {}", words),
-            None if res.status == 401 || res.status == 403 => "let.ai no longer knows this laptop's connection.".to_string(),
-            None if res.status == 404 => "This let.ai cannot revoke a key yet.".to_string(),
-            None => format!("let.ai answered {}.", res.status),
-        });
+        return match said_sentence(&res) {
+            Some(words) if res.status == 404 => Ok(KeyRemoved::NotHeld(words)),
+            Some(words) => Err(format!("let.ai answered: {}", words)),
+            None if res.status == 401 || res.status == 403 => Err("let.ai no longer knows this laptop's connection.".to_string()),
+            None if res.status == 404 => Err("This let.ai cannot revoke a key yet.".to_string()),
+            None => Err(format!("let.ai answered {}.", res.status)),
+        };
     }
     match Json::parse(&res.text()).ok().and_then(|b| b.get("revoked").and_then(|v| v.as_bool())) {
-        Some(true) => Ok(()),
+        Some(true) => Ok(KeyRemoved::Revoked),
         _ => Err("let.ai did not say it revoked the key.".to_string()),
     }
 }
