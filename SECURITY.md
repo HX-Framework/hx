@@ -80,6 +80,21 @@ device token into any response, and `state.json` stays daemon-owned (mutating
 maintenance actions stop the daemon first, exactly like the CLI). Findings
 against this surface are in scope.
 
+### Work Locally (`hx git setup`, `hx git-credential`)
+
+The key that signs requests for git passwords is a P-256 key made inside the
+laptop's chip, which signs with it and never hands it out, so a copy of hx's
+files opens nothing on another machine. A build people install has no software
+key; one exists only in test builds. Each request carries an ECDSA signature
+over SHA-256 of its exact body bytes, and a password request also carries the
+time and a fresh random nonce, so let.ai can refuse a captured request sent
+again later.
+A password names one repository, lasts 5 minutes, and is handed to git on
+stdout only: hx writes it to no file and no log. What `hx git setup` keeps on
+the disk is no secret: the key's id at let.ai, the door's address and the
+gateway (`~/.let/hx/git.json`). Values git would read as more than one line are
+refused, so a password cannot carry attributes of its own into git.
+
 ### Self-update trust model
 
 `hx` updates itself by fetching a binary and its SHA-256 from the gateway's

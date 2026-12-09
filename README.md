@@ -185,10 +185,44 @@ hx disconnect [--local]                      # forget the device token
 hx uninstall [--purge]                       # remove daemon + binary
 hx --version
 
+# Work Locally:
+hx git setup [--remove]                      # git asks hx for its password at git.let.ai
+hx git status                                # the key, this laptop's checks, today's Allows
+
 # Foreground (debug):
 hx watch [--local] [--once] [--only /abs/path.jsonl]
 hx tick  [--local]                           # one upload pass, exit
 ```
+
+## Work Locally
+
+`hx git setup` lets git on this laptop reach code through `https://git.let.ai`
+with no password of its own to keep. It makes a P-256 key inside the laptop's
+chip (the Secure Enclave on a Mac, the TPM 2.0 chip on Windows and Linux),
+registers its public half with let.ai, and writes these lines into git's
+global settings:
+
+```ini
+[credential "https://git.let.ai"]
+	helper =
+	helper = !hx git-credential
+	useHttpPath = true
+[includeIf "hasconfig:remote.*.url:https://git.let.ai/**"]
+	path = ~/.config/hx/git-identity
+```
+
+From then on, when git needs a password there it runs `hx git-credential get`,
+which asks let.ai for one, signed by the chip's key, for that one repository
+and good for 5 minutes. The first time each day for each repository, let.ai
+first wants a person to press Allow: hx opens the page in the browser and
+prints its code, and git waits. The password lives only in git's memory for
+that one command. The empty `helper =` line keeps every other credential store
+away from `git.let.ai`, and the identity file gives commits in those clones the
+name and no-reply address let.ai returned. Setup needs git 2.36 or newer.
+
+`hx git setup --remove` takes the lines and the identity file out again.
+`--local` with `--door <url>` sets up a local dev stack (`hx connect --local`)
+beside it.
 
 ## Web UI
 

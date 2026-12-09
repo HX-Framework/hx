@@ -208,7 +208,7 @@ fn pad_end(s: &str, w: usize) -> String {
 }
 
 #[derive(Clone, Copy)]
-struct TableWidths {
+pub struct TableWidths {
     label: usize,
     value: usize,
 }
@@ -236,7 +236,7 @@ fn locale_is_utf8() -> bool {
 
 /// `printStatusTable`: aligned `Label: value` lines when piped, a dimmed
 /// two-column box on a TTY.
-fn print_status_table(rows: &[Row], min: Option<TableWidths>) {
+pub fn print_status_table(rows: &[Row], min: Option<TableWidths>) {
     if rows.is_empty() {
         return;
     }
