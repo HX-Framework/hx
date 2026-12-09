@@ -5,7 +5,8 @@
 //! This file holds the trait and picks the platform's file:
 //! `laptop_key_macos.rs` (the Secure Enclave), `laptop_key_windows.rs` and
 //! `laptop_key_linux.rs` (the TPM 2.0 chip). Each has
-//! `pub fn open(create: bool) -> Result<Box<dyn LaptopKey>, String>`.
+//! `pub fn open(create: bool) -> Result<Box<dyn LaptopKey>, String>` and
+//! `pub fn delete() -> Result<(), String>`, which answers Ok when there is no key.
 //!
 //! A software key exists only under `#[cfg(test)]` (`test_key`), never in a
 //! build people install.
@@ -34,6 +35,18 @@ pub fn open_laptop_key(create: bool) -> Result<Box<dyn LaptopKey>, String> {
         let _ = create;
         Err("this laptop has no chip hx can use".to_string())
     }
+}
+
+/// Deletes this laptop's key for code from its chip; Ok when there is none.
+pub fn delete_laptop_key() -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    return crate::laptop_key_macos::delete();
+    #[cfg(windows)]
+    return crate::laptop_key_windows::delete();
+    #[cfg(target_os = "linux")]
+    return crate::laptop_key_linux::delete();
+    #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
+    Ok(())
 }
 
 /// The DER of a P-256 SubjectPublicKeyInfo up to its point: the

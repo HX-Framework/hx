@@ -208,6 +208,32 @@ pub fn register_key(lane: &Lane, key: &dyn LaptopKey, facts_json: &str) -> Resul
     Ok(Registered { key_id, name, email })
 }
 
+// ── POST /git/key/remove ────────────────────────────────────────────────────
+
+/// `POST /git/key/remove`: let.ai revokes the key and ends its Allows. It
+/// carries the device's bearer alone, with no signature, since the key may
+/// already be gone. Err is one sentence on why let.ai was not told.
+pub fn remove_key(lane: &Lane, key_id: &str) -> Result<(), String> {
+    assert_secure_fetch_url(&lane.gateway, "git key remove").map_err(|e| e.message())?;
+    let body = obj(vec![("keyId", Json::str(key_id))]).stringify();
+    let headers: Vec<(&str, String)> = vec![("authorization", format!("Bearer {}", lane.token)), ("content-type", "application/json".to_string())];
+    let res = request("git key remove", "POST", &format!("{}/git/key/remove", lane.gateway), &headers, Some(body.as_bytes()), TIMEOUT_MS)
+        .map_err(|_| "let.ai did not answer.".to_string())?;
+    if !res.ok() {
+        let message = Json::parse(&res.text()).ok().and_then(|b| b.get_string("message")).map(|m| one_line(&m)).filter(|m| !m.is_empty());
+        return Err(match message {
+            Some(m) if m.ends_with('.') => format!("let.ai answered: {}", m),
+            Some(m) => format!("let.ai answered: {}.", m),
+            None if res.status == 401 || res.status == 403 => "let.ai no longer knows this laptop's connection.".to_string(),
+            None => format!("let.ai answered {}.", res.status),
+        });
+    }
+    match Json::parse(&res.text()).ok().and_then(|b| b.get("revoked").and_then(|v| v.as_bool())) {
+        Some(true) => Ok(()),
+        _ => Err("let.ai did not say it revoked the key.".to_string()),
+    }
+}
+
 // ── POST /git/password ──────────────────────────────────────────────────────
 
 #[derive(Debug, PartialEq)]

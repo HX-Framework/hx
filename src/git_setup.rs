@@ -17,7 +17,8 @@
 //! The lines go into the person's global git settings through git itself
 //! (`git config --global`), so git's own quoting, locking and choice of file
 //! hold. Setup takes out any earlier copy first, so they are there once
-//! however often it runs.
+//! however often it runs. `--remove` has let.ai revoke the key, deletes it
+//! from the chip, and takes the lines and the identity file out.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -25,9 +26,9 @@ use std::process::{Command, Output, Stdio};
 
 use crate::commands::{flag, has_flag};
 use crate::laptop_facts::{read_laptop_facts, LaptopFacts};
-use crate::laptop_key::{open_laptop_key, LaptopKey};
+use crate::laptop_key::{delete_laptop_key, open_laptop_key, LaptopKey};
 use crate::logger::say;
-use crate::work_locally::{door_origin, read_saved, read_status, register_key, remove_saved, write_saved, Lane, Saved, DOOR};
+use crate::work_locally::{door_origin, read_saved, read_status, register_key, remove_key, remove_saved, write_saved, Lane, Saved, DOOR};
 
 /// The identity file the includeIf names, as git expands it.
 pub const IDENTITY_PATH: &str = "~/.config/hx/git-identity";
@@ -397,17 +398,68 @@ pub fn remove_laptop(git: &Git, door: &str) -> Result<bool, String> {
     Ok(removed || had_identity)
 }
 
+/// `--remove`, in its order: let.ai revokes the key setup registered, the
+/// key leaves the chip (unless git still uses it at `other_door`, set up
+/// beside this one), then git's lines and the identity file go. When let.ai
+/// cannot be told, the key is deleted all the same. Returns the lines to say,
+/// and whether the chip refused to delete the key.
+pub fn remove_everything(
+    git: &Git,
+    door: &str,
+    lane: Result<&Lane, &str>,
+    saved: Option<&Saved>,
+    other_door: Option<&str>,
+    delete_key: &dyn Fn() -> Result<(), String>,
+) -> Result<(Vec<String>, bool), String> {
+    let mut lines = Vec::new();
+    let mut failed = false;
+    if let Some(s) = saved {
+        let told = match lane {
+            Ok(l) => remove_key(l, &s.key_id),
+            Err(why) => Err(why.to_string()),
+        };
+        lines.push(match told {
+            Ok(()) => "let.ai revoked this laptop's key and ended its Allows.".to_string(),
+            Err(why) => format!("{} This laptop's key stays listed at let.ai until someone presses Disconnect in Settings \u{203a} Devices.", why),
+        });
+    }
+    let place = chip_place(saved.map(|s| s.chip.as_str()).unwrap_or(""));
+    match other_door {
+        Some(other) => lines.push(format!("The key for code stays in {}: git still uses it at {}.", place, other)),
+        None => match delete_key() {
+            Ok(()) if saved.is_some() => lines.push(format!("The key for code is deleted from {}.", place)),
+            Ok(()) => {}
+            Err(e) => {
+                failed = true;
+                lines.push(format!("The key for code could not be deleted from {}: {}", place, e));
+            }
+        },
+    }
+    let removed = remove_laptop(git, door)?;
+    lines.push(if removed || saved.is_some() {
+        format!("git no longer asks {} for a password at {}.", crate::bin_name(), door)
+    } else {
+        format!("Work Locally was not set up for {} on this laptop.", door)
+    });
+    Ok((lines, failed))
+}
+
 fn cmd_remove(args: &[String], local: bool) -> Result<i32, String> {
     let door = door_for(args, local)?;
     let git = Git::system();
-    let removed = remove_laptop(&git, &door)?;
-    let had_saved = remove_saved(local);
-    if removed || had_saved {
-        say(&format!("git no longer asks {} for a password at {}.", crate::bin_name(), door));
-    } else {
-        say(&format!("Work Locally was not set up for {} on this laptop.", door));
+    let saved = read_saved(local);
+    let lane = Lane::read(local);
+    let lane = match &lane {
+        Ok(l) => Ok(l),
+        Err(_) => Err("This laptop is not connected to let.ai."),
+    };
+    let other_door = read_saved(!local).map(|s| s.door);
+    let (lines, failed) = remove_everything(&git, &door, lane, saved.as_ref(), other_door.as_deref(), &delete_laptop_key)?;
+    remove_saved(local);
+    for line in lines {
+        say(&line);
     }
-    Ok(0)
+    Ok(if failed { 1 } else { 0 })
 }
 
 // ── hx git status ───────────────────────────────────────────────────────────
@@ -494,7 +546,8 @@ fn git_help(name: &str) {
     say("");
     say("  setup      Make the key in this laptop's chip, register it with let.ai,");
     say(&format!("             and let git ask {} for a password at {}", name, DOOR));
-    say("             --remove  Take git's lines and the identity file out again");
+    say("             --remove  let.ai revokes the key, it leaves the chip, and git's");
+    say("                       lines and the identity file go");
     say("  status     The key and its chip, this laptop's checks, today's Allows");
     say("");
     say("  --local    setup/status: against the local stack (`connect --local`),");
@@ -654,6 +707,113 @@ pub mod tests {
         // Nothing left: a second remove says so and changes nothing.
         assert!(!remove_laptop(&sb.git, DOOR).unwrap());
         assert_eq!(sb.global_config(), "[user]\n\tname = Ada\n");
+    }
+
+    /// The lines and the identity file, as setup leaves them.
+    fn set_up(sb: &Sandbox) -> PathBuf {
+        doc_lines(&sb.git).unwrap();
+        let file = identity_file(&sb.git, DOOR).unwrap().unwrap();
+        write_identity(&sb.git, &file, "Ada Lovelace", "ada.lovelace@noreply.example.com").unwrap();
+        file
+    }
+
+    fn saved_at(gateway: &str) -> Saved {
+        Saved { key_id: "key-7".into(), chip: "secure-enclave".into(), door: DOOR.into(), gateway: gateway.into() }
+    }
+
+    #[test]
+    fn remove_has_let_ai_revoke_the_key_then_deletes_it_then_takes_the_lines_out() {
+        if usable_git().is_none() {
+            return;
+        }
+        let sb = Sandbox::new("remove-all");
+        let file = set_up(&sb);
+        let letai = stand_in::start("device-token", None, |_, _| (200, "{\"revoked\":true}".to_string()));
+        let lane = Lane { gateway: letai.url.clone(), token: "device-token".into(), local: false };
+        let order = std::cell::RefCell::new(Vec::new());
+        let delete = || {
+            // The key leaves the chip after let.ai was told, and before git's lines go.
+            order.borrow_mut().push((letai.seen.lock().unwrap().len(), sb.global_config().contains("git-credential")));
+            Ok(())
+        };
+        let (lines, failed) = remove_everything(&sb.git, DOOR, Ok(&lane), Some(&saved_at(&letai.url)), None, &delete).unwrap();
+        assert_eq!(
+            lines,
+            vec![
+                "let.ai revoked this laptop's key and ended its Allows.",
+                "The key for code is deleted from this Mac's Secure Enclave.",
+                "git no longer asks hx for a password at https://git.let.ai.",
+            ]
+        );
+        assert!(!failed);
+        assert_eq!(order.into_inner(), vec![(1, true)]);
+        let seen = letai.seen.lock().unwrap();
+        assert_eq!((seen[0].method.as_str(), seen[0].path.as_str()), ("POST", "/git/key/remove"));
+        assert_eq!(String::from_utf8_lossy(&seen[0].body), "{\"keyId\":\"key-7\"}");
+        assert_eq!(seen[0].header("authorization"), Some("Bearer device-token"));
+        assert_eq!(seen[0].header("x-hx-git-signature"), None, "the bearer alone: the key may be gone");
+        assert_eq!(sb.global_config(), "");
+        assert!(!file.exists());
+    }
+
+    #[test]
+    fn remove_deletes_the_key_even_when_let_ai_cannot_be_told() {
+        if usable_git().is_none() {
+            return;
+        }
+        let sb = Sandbox::new("remove-offline");
+        set_up(&sb);
+        // A port nothing listens on.
+        let closed = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://127.0.0.1:{}", l.local_addr().unwrap().port())
+        };
+        let lane = Lane { gateway: closed.clone(), token: "device-token".into(), local: false };
+        let deleted = std::cell::Cell::new(false);
+        let delete = || {
+            deleted.set(true);
+            Ok(())
+        };
+        let (lines, failed) = remove_everything(&sb.git, DOOR, Ok(&lane), Some(&saved_at(&closed)), None, &delete).unwrap();
+        assert_eq!(lines[0], "let.ai did not answer. This laptop's key stays listed at let.ai until someone presses Disconnect in Settings \u{203a} Devices.");
+        assert!(deleted.get() && !failed);
+        assert_eq!(sb.global_config(), "");
+        // Not connected at all: the same, in its own words.
+        set_up(&sb);
+        let (lines, _) = remove_everything(&sb.git, DOOR, Err("This laptop is not connected to let.ai."), Some(&saved_at(&closed)), None, &delete).unwrap();
+        assert!(lines[0].starts_with("This laptop is not connected to let.ai. This laptop's key stays listed"), "{}", lines[0]);
+    }
+
+    #[test]
+    fn remove_keeps_the_key_git_still_uses_elsewhere_and_says_when_the_chip_refuses() {
+        if usable_git().is_none() {
+            return;
+        }
+        let sb = Sandbox::new("remove-keep");
+        set_up(&sb);
+        let letai = stand_in::start("t", None, |_, _| (200, "{\"revoked\":true}".to_string()));
+        let lane = Lane { gateway: letai.url.clone(), token: "t".into(), local: false };
+        let never = || -> Result<(), String> { panic!("the key another setup uses was deleted") };
+        let (lines, _) = remove_everything(&sb.git, DOOR, Ok(&lane), Some(&saved_at(&letai.url)), Some("http://localhost:8787"), &never).unwrap();
+        assert_eq!(lines[1], "The key for code stays in this Mac's Secure Enclave: git still uses it at http://localhost:8787.");
+        set_up(&sb);
+        let refuses = || -> Result<(), String> { Err("the Secure Enclave refused".to_string()) };
+        let (lines, failed) = remove_everything(&sb.git, DOOR, Ok(&lane), Some(&saved_at(&letai.url)), None, &refuses).unwrap();
+        assert!(failed);
+        assert_eq!(lines[1], "The key for code could not be deleted from this Mac's Secure Enclave: the Secure Enclave refused");
+        assert_eq!(sb.global_config(), "", "git's lines go all the same");
+    }
+
+    #[test]
+    fn remove_with_nothing_set_up_says_so() {
+        if usable_git().is_none() {
+            return;
+        }
+        let sb = Sandbox::new("remove-nothing");
+        let ok = || Ok(());
+        let (lines, failed) = remove_everything(&sb.git, DOOR, Err("unused"), None, None, &ok).unwrap();
+        assert_eq!(lines, vec!["Work Locally was not set up for https://git.let.ai on this laptop."]);
+        assert!(!failed);
     }
 
     #[test]

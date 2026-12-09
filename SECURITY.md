@@ -94,6 +94,9 @@ stdout only: hx writes it to no file and no log. What `hx git setup` keeps on
 the disk is no secret: the key's id at let.ai, the door's address and the
 gateway (`~/.let/hx/git.json`). Values git would read as more than one line are
 refused, so a password cannot carry attributes of its own into git.
+`hx git setup --remove` has let.ai revoke the key with the device token alone
+(the key may already be gone), then deletes it from the chip; when let.ai
+cannot be reached, the key is deleted all the same.
 
 ### Self-update trust model
 

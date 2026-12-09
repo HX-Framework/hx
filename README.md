@@ -220,7 +220,8 @@ that one command. The empty `helper =` line keeps every other credential store
 away from `git.let.ai`, and the identity file gives commits in those clones the
 name and no-reply address let.ai returned. Setup needs git 2.36 or newer.
 
-`hx git setup --remove` takes the lines and the identity file out again.
+`hx git setup --remove` has let.ai revoke the key and end its Allows, deletes
+the key from the chip, and takes the lines and the identity file out again.
 `--local` with `--door <url>` sets up a local dev stack (`hx connect --local`)
 beside it.
 
