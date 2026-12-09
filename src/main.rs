@@ -34,6 +34,15 @@ mod home;
 mod js;
 mod jscan;
 mod json;
+mod laptop_key;
+#[cfg(target_os = "linux")]
+mod laptop_key_linux;
+// The Mac's file also builds for the tests on every Unix: its file logic is
+// checked there with a software stand-in for the Secure Enclave.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+mod laptop_key_macos;
+#[cfg(windows)]
+mod laptop_key_windows;
 mod ledger;
 mod logger;
 mod logs;

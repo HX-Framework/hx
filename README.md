@@ -158,8 +158,9 @@ git clone https://github.com/hx-framework/hx && cd hx
 The gateway URL is optional and defaults to production (`https://let.ai/_api/hx-gateway`).
 Pass your workbench's hx gateway explicitly instead (e.g.
 `./install-from-source.sh https://<your-workbench>/_api/hx-gateway`) to connect to a
-different environment. The script needs only the Rust toolchain ([rustup](https://rustup.rs));
-it offers to install it when it is missing. The web UI comes already built with the source
+different environment. The script needs only the Rust toolchain ([rustup](https://rustup.rs)),
+and on a Mac Xcode's Command Line Tools, which Rust's linker needs there anyway; it offers to
+install Rust when it is missing. The web UI comes already built with the source
 (`ui/dist`, see [Develop](#develop)). The script builds hx (`cargo build --release --locked`),
 installs `target/release/hx` to `~/.let/bin/hx` (ad-hoc code-signing it on macOS), adds
 `~/.let/bin` to your shell's `PATH`, seeds the gateway into `~/.let/hx/config.json`, and
@@ -183,6 +184,7 @@ hx start | stop | restart                    # background-mirror service
 hx update                                    # fetch the latest binary, restart daemon
 hx disconnect [--local]                      # forget the device token
 hx uninstall [--purge]                       # remove daemon + binary
+hx doctor laptop-key                         # the laptop's key for code: sign and check
 hx --version
 
 # Foreground (debug):
@@ -425,7 +427,10 @@ first.
 
 hx is a Rust crate (stable Rust, 1.80 or later), and building it needs nothing
 else. The web UI that `hx ui` serves is a React app under `ui/src`; its build,
-`ui/dist`, is committed, and every build of hx embeds it.
+`ui/dist`, is committed, and every build of hx embeds it. On a Mac the build also
+compiles one Swift file, `src/laptop_key_macos.swift` (the laptop's key for code,
+see [SECURITY.md](SECURITY.md)), with `swiftc` from Xcode's Command Line Tools,
+which Rust's linker needs on a Mac anyway.
 
 ```sh
 cargo run -- <subcmd>                     # run from source, e.g. cargo run -- status

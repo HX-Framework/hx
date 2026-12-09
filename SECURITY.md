@@ -80,6 +80,26 @@ device token into any response, and `state.json` stays daemon-owned (mutating
 maintenance actions stop the daemon first, exactly like the CLI). Findings
 against this surface are in scope.
 
+### The laptop's key for code
+
+`hx` signs its requests for a git password with a P-256 key whose private half
+never leaves the laptop's chip (`src/laptop_key.rs`). `hx doctor laptop-key`
+makes or opens it, signs a test message and checks the signature.
+
+On a Mac the key is made inside the Secure Enclave by CryptoKit
+(`src/laptop_key_macos.rs` and `.swift`). hx keeps only the key's
+`dataRepresentation`, in `~/.let/hx/laptop-key/secure-enclave` (mode 0600):
+the private key encrypted by the Secure Enclave with a key that never leaves
+it, which no other machine can use. No keychain item is involved, so the plain
+command-line build needs no entitlement, and a new version of hx opens the same
+key. The key signs with no prompt once the Mac has been unlocked after a
+restart, and never leaves the Mac. What it proves is the laptop, not the
+person: any program running as the same user can ask the Secure Enclave to sign
+with it, as it could ask hx, but no one can copy it off the Mac. A Mac without a
+Secure Enclave (an Intel Mac without Apple's T2 chip) gets no key.
+`hx uninstall --purge` deletes the file, and with it the key. Findings against
+this surface are in scope.
+
 ### Self-update trust model
 
 `hx` updates itself by fetching a binary and its SHA-256 from the gateway's
