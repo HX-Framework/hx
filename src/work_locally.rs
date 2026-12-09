@@ -147,16 +147,23 @@ fn unreachable(e: &NetError) -> String {
     format!("could not reach let.ai: {}", e.message())
 }
 
-/// The error a non-2xx answer stands for: let.ai's own `message` when it
-/// sent one.
+/// let.ai's own sentence in a refusal: `message`, else `error` (the
+/// workbench api's name for it), when it reads as a sentence for a person. A
+/// bare code (`invalid or revoked token`) or a parser's text is not one.
+fn said_sentence(res: &Response) -> Option<String> {
+    let body = Json::parse(&res.text()).ok()?;
+    ["message", "error"].iter().filter_map(|k| body.get_string(k)).map(|m| one_line(&m)).find(|m| m.len() > 1 && m.ends_with('.'))
+}
+
+/// The error a non-2xx answer stands for, in one line.
 fn refusal(res: &Response) -> String {
     let name = crate::bin_name();
-    if let Some(message) = Json::parse(&res.text()).ok().and_then(|b| b.get_string("message")).filter(|m| !m.trim().is_empty()) {
-        return one_line(&message);
+    if let Some(words) = said_sentence(res) {
+        return words;
     }
     match res.status {
         401 | 403 => format!("let.ai no longer knows this laptop's connection. Run `{} connect`, then `{} git setup`.", name, name),
-        404 => format!("this let.ai does not offer Work Locally yet ({}).", res.status),
+        404 => "this let.ai does not offer Work Locally yet.".to_string(),
         _ if res.status_text.is_empty() => format!("let.ai answered {}.", res.status),
         _ => format!("let.ai answered {} {}.", res.status, res.status_text),
     }
@@ -220,11 +227,10 @@ pub fn remove_key(lane: &Lane, key_id: &str) -> Result<(), String> {
     let res = request("git key remove", "POST", &format!("{}/git/key/remove", lane.gateway), &headers, Some(body.as_bytes()), TIMEOUT_MS)
         .map_err(|_| "let.ai did not answer.".to_string())?;
     if !res.ok() {
-        let message = Json::parse(&res.text()).ok().and_then(|b| b.get_string("message")).map(|m| one_line(&m)).filter(|m| !m.is_empty());
-        return Err(match message {
-            Some(m) if m.ends_with('.') => format!("let.ai answered: {}", m),
-            Some(m) => format!("let.ai answered: {}.", m),
+        return Err(match said_sentence(&res) {
+            Some(words) => format!("let.ai answered: {}", words),
             None if res.status == 401 || res.status == 403 => "let.ai no longer knows this laptop's connection.".to_string(),
+            None if res.status == 404 => "This let.ai cannot revoke a key yet.".to_string(),
             None => format!("let.ai answered {}.", res.status),
         });
     }
@@ -515,6 +521,28 @@ mod tests {
         assert_eq!(status.allows, vec![StatusAllow { path: "partners/acme/widgets".into(), until: "2026-12-10T20:05:00Z".into() }]);
         let empty = parse_status(&Json::parse("{}").unwrap());
         assert!(empty.keys.is_empty() && empty.allows.is_empty());
+    }
+
+    fn answer(status: u16, body: &str) -> Response {
+        Response { status, status_text: String::new(), headers: Vec::new(), body: body.as_bytes().to_vec() }
+    }
+
+    #[test]
+    fn a_refusal_says_let_ais_sentence_or_what_its_status_means() {
+        // The device bearer's own codes: the connection ended.
+        assert_eq!(refusal(&answer(401, "{\"error\":\"invalid or revoked token\"}")), "let.ai no longer knows this laptop's connection. Run `hx connect`, then `hx git setup`.");
+        // A sentence for a person, as `error` or as `message`.
+        assert_eq!(refusal(&answer(401, "{\"error\":\"The request is not signed by this laptop's key for code.\"}")), "The request is not signed by this laptop's key for code.");
+        assert_eq!(
+            refusal(&answer(503, "{\"error\":\"let.ai could not read your account just now. Run hx git setup again.\",\"code\":\"identity_unavailable\"}")),
+            "let.ai could not read your account just now. Run hx git setup again."
+        );
+        assert_eq!(refusal(&answer(409, "{\"message\":\"This key is already another laptop's key for code.\"}")), "This key is already another laptop's key for code.");
+        // A route this let.ai does not have, as its web framework answers it.
+        assert_eq!(refusal(&answer(404, "{\"message\":\"Route POST:/api/hx-gateway/git/key not found\",\"error\":\"Not Found\",\"statusCode\":404}")), "this let.ai does not offer Work Locally yet.");
+        // A parser's text is no sentence.
+        assert_eq!(refusal(&answer(400, "{\"error\":\"[{\\\"code\\\":\\\"too_small\\\"}]\"}")), "let.ai answered 400.");
+        assert_eq!(refusal(&answer(502, "<html>bad gateway</html>")), "let.ai answered 502.");
     }
 
     #[test]
