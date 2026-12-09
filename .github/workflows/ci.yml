@@ -83,33 +83,8 @@ jobs:
 
       # The laptop's key for code lives in the TPM 2.0 chip
       # (src/laptop_key_windows.rs). Its tests run every NCrypt call against
-      # Windows' software key service, and against the TPM when the runner has
-      # one; this step prints which, and what a laptop without one hears.
+      # Windows' software key service, and against the TPM when the machine
+      # has one. GitHub's Windows runners have none, so this prints what a
+      # laptop without one hears; a real laptop runs the same tests on its TPM.
       - name: The TPM tests, with what they print
-        run: cargo test --release --locked laptop_key_windows -- --nocapture
-
-      - name: TPM probe (temporary)
-        continue-on-error: true
-        shell: pwsh
-        run: |
-          tpmtool getdeviceinformation
-          Get-Tpm | Format-List
-
-  windows-arm:
-    name: Test (windows-11-arm)
-    runs-on: windows-11-arm
-    steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
-
-      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-
-      - name: TPM probe (temporary)
-        continue-on-error: true
-        shell: pwsh
-        run: |
-          tpmtool getdeviceinformation
-          Get-Tpm | Format-List
-
-      - name: The TPM tests, with what they print
-        run: cargo test --release --locked laptop_key_windows -- --nocapture
+        run: cargo test --release --locked laptop_key_windows -- --nocapture --test-threads=1

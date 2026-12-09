@@ -961,7 +961,7 @@ mod windows_tests {
     #[test]
     fn tpm_a_real_key_when_this_machine_has_a_tpm_2_chip() {
         match tpm_2() {
-            Err(why) => println!("TPM: none hx can use here, so no real key was made. {}", why),
+            Err(why) => println!("TPM: none hx can use here, so no real key was made: {}", why),
             Ok(()) => {
                 let (make_ms, sign_ms) = every_step(PLATFORM_PROVIDER);
                 println!(

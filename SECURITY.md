@@ -80,6 +80,21 @@ device token into any response, and `state.json` stays daemon-owned (mutating
 maintenance actions stop the daemon first, exactly like the CLI). Findings
 against this surface are in scope.
 
+### The laptop's key for code
+
+`hx` signs its requests for a git password with a P-256 key whose private half
+never leaves the laptop's chip (`src/laptop_key.rs`).
+
+On Windows the key is made inside the TPM 2.0 chip by Windows' Microsoft
+Platform Crypto Provider (`src/laptop_key_windows.rs`): a persisted
+`ECDSA_P256` key named `hx key for code`, in the user's own key store. Windows
+keeps it in the user's profile, encrypted by the TPM, so a copy of the file
+opens nothing on another machine. Its export policy forbids export, it has no
+PIN and no UI policy, and every call to it is silent, so it signs with no
+prompt or fails with a reason. A laptop with no TPM 2.0 chip gets no key. What
+the key proves is the laptop, not the person at it: any program that runs as
+that Windows user can ask it to sign.
+
 ### Self-update trust model
 
 `hx` updates itself by fetching a binary and its SHA-256 from the gateway's
