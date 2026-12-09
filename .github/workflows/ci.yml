@@ -62,7 +62,23 @@ jobs:
       - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
 
+      # The laptop's key for code on Linux lives in a TPM 2.0 chip
+      # (src/laptop_key_linux.rs). Its tests run against swtpm, a software
+      # TPM 2.0, installed on this runner only, and check its signatures with
+      # openssl as well. HX_TEST_SWTPM makes them fail, not skip, when either
+      # cannot run. (The runner's kernel has no vTPM proxy, so swtpm serves a
+      # socket rather than /dev/tpmrm0.)
+      - name: Install a software TPM 2.0 (swtpm)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends swtpm
+          swtpm --version
+          openssl version
+          ls -l /dev/tpm* 2>/dev/null || echo "This runner has no TPM device of its own."
+
       - name: Build and test hx
+        env:
+          HX_TEST_SWTPM: "1"
         run: cargo test --release --locked
 
   # Windows runs as a SEPARATE job, not a matrix leg of the one above: a matrix

@@ -34,6 +34,13 @@ mod home;
 mod js;
 mod jscan;
 mod json;
+mod laptop_key;
+#[cfg(target_os = "linux")]
+mod laptop_key_linux;
+#[cfg(target_os = "macos")]
+mod laptop_key_macos;
+#[cfg(windows)]
+mod laptop_key_windows;
 mod ledger;
 mod logger;
 mod logs;
