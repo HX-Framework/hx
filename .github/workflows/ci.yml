@@ -116,7 +116,11 @@ jobs:
           Protect-TestVolume $on
           $suspended = New-TestVolume "hxsuspended"
           Protect-TestVolume $suspended
-          Suspend-BitLocker -MountPoint $suspended -RebootCount 0 | Out-Null
+          # A data volume's protection is suspended with no restart count, which
+          # only the system drive takes.
+          manage-bde -protectors -disable $suspended | Out-Host
+          if ($LASTEXITCODE -ne 0) { throw "manage-bde could not suspend BitLocker on $suspended" }
+          if ((Get-BitLockerVolume -MountPoint $suspended).ProtectionStatus -ne "Off") { throw "BitLocker on $suspended is still protecting it" }
           $off = New-TestVolume "hxoff"
           Get-BitLockerVolume -MountPoint $on, $suspended, $off | Format-Table MountPoint, VolumeStatus, ProtectionStatus, EncryptionPercentage | Out-Host
           Add-Content -Path $env:GITHUB_ENV -Encoding ascii -Value "HX_TEST_BITLOCKER_ON=$on", "HX_TEST_BITLOCKER_SUSPENDED=$suspended", "HX_TEST_BITLOCKER_OFF=$off"
