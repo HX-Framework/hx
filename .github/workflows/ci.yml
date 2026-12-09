@@ -138,7 +138,9 @@ jobs:
           Add-Content -Path $env:GITHUB_ENV -Value "HX_TEST_EXE=$exe"
 
       # The same tests in a standard user's process, with no administrator
-      # rights: the account hx runs as on a laptop.
+      # rights: the account hx runs as on a laptop. The BitLocker library
+      # answers it; the shell's property gives it no value here, so the tests
+      # let the shell stay silent then, but never answer wrong.
       - name: The laptop checks read BitLocker, as a standard user
         shell: powershell
         run: |
@@ -153,6 +155,7 @@ jobs:
             "set HX_TEST_BITLOCKER_ON=$env:HX_TEST_BITLOCKER_ON",
             "set HX_TEST_BITLOCKER_SUSPENDED=$env:HX_TEST_BITLOCKER_SUSPENDED",
             "set HX_TEST_BITLOCKER_OFF=$env:HX_TEST_BITLOCKER_OFF",
+            "set HX_TEST_SHELL_MAY_BE_SILENT=1",
             "`"$dir\hx-test.exe`" laptop_facts --include-ignored --nocapture --test-threads=1 > `"$dir\out.txt`" 2>&1",
             "echo %ERRORLEVEL% > `"$dir\code.txt`""
           ) | Set-Content -Path "$dir\run.cmd" -Encoding ascii

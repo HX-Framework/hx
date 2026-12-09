@@ -12,10 +12,10 @@
 //!   build from `kern.osproductversion` and `kern.osversion`, and FileVault
 //!   from `fdesetup status`.
 //! - Windows: the computer's name, the version and build from `RtlGetVersion`
-//!   and the registry, the edition from the registry's EditionID, and BitLocker on the system drive from the BitLocker
-//!   library (`FveGetStatusW` in fveapi.dll), or from the shell's
-//!   `System.Volume.BitLockerProtection` when the library cannot answer. Both
-//!   answer a standard user.
+//!   and the registry, the edition from the registry's EditionID, and BitLocker
+//!   on the system drive from the BitLocker library (`FveGetStatusW` in
+//!   fveapi.dll), which answers a standard user, or from the shell's
+//!   `System.Volume.BitLockerProtection` when the library cannot answer.
 //! - Linux: the pretty name or the host name, the kernel, the distribution and
 //!   its release from `/etc/os-release`, and whether `/` and the home folder
 //!   sit on LUKS all the way down to their disks, from `/proc/self/mountinfo`
@@ -1773,11 +1773,15 @@ bad line
 
     /// BitLocker volumes a Windows CI runner builds (one on, one suspended,
     /// one never encrypted), read by both of hx's reads. The workflow runs
-    /// this once as its administrator and once as a standard user.
+    /// this once as its administrator and once as a standard user. The
+    /// shell's property gives a standard user's process on the runner no
+    /// value (`HX_TEST_SHELL_MAY_BE_SILENT`): it may stay silent, which hx
+    /// reads as cannot tell, but it may never answer wrong.
     #[cfg(windows)]
     #[test]
     #[ignore = "needs the BitLocker volumes the CI workflow builds"]
     fn real_bitlocker_volumes_are_read() {
+        let shell_may_be_silent = std::env::var_os("HX_TEST_SHELL_MAY_BE_SILENT").is_some();
         let mut checked = 0;
         for (var, want) in [("HX_TEST_BITLOCKER_ON", true), ("HX_TEST_BITLOCKER_SUSPENDED", false), ("HX_TEST_BITLOCKER_OFF", false)] {
             let Ok(drive) = std::env::var(var) else { continue };
@@ -1786,7 +1790,10 @@ bad line
             let disk = system::bitlocker(&drive);
             println!("{} ({}): library {:?}, shell {:?}, read {:?}: {}", var, drive, library, shell, disk.encrypted, disk.how);
             assert_eq!(library.as_ref().ok().and_then(|l| l.1).map(|s| s.0), Some(want), "{}: the library read {:?}", var, library);
-            assert_eq!(shell.as_ref().ok().and_then(|s| s.1).map(|s| s.0), Some(want), "{}: the shell read {:?}", var, shell);
+            match &shell {
+                Ok((value, state)) => assert_eq!(state.map(|s| s.0), Some(want), "{}: the shell's property is {}", var, value),
+                Err(why) => assert!(shell_may_be_silent, "{}: the shell gave no answer: {}", var, why),
+            }
             assert_eq!(disk.encrypted, Some(want), "{}", disk.how);
             checked += 1;
         }
