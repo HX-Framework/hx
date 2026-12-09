@@ -30,6 +30,10 @@
 #   curl -fsSL <this-url> -o install.sh
 #   less install.sh
 #   sh install.sh
+#
+# The whole script is the function main, which its last line runs, so a download
+# that stops part way runs nothing.
+main() {
 set -eu
 
 HX_GATEWAY_URL="http://127.0.0.1:47913/_api/hx-gateway"
@@ -736,3 +740,6 @@ else
   printf '  %s(%s is not writable — add %s to it to type a bare hx)%s\n' "$DIM" "$rc" "$path_line" "$RST"
   echo ""
 fi
+}
+
+main "$@"
