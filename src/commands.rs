@@ -430,13 +430,17 @@ pub fn cmd_sync_detail(name: &str, json: bool) -> Result<i32, String> {
     Ok(if doctor.ok { 0 } else { 1 })
 }
 
-/// `hx doctor sync [--json]`.
+/// `hx doctor sync [--json]`, `hx doctor laptop-facts [--json]`.
 pub fn cmd_doctor(name: &str, args: &[String]) -> Result<i32, String> {
-    if args.get(2).map(|s| s.as_str()) != Some("sync") {
-        say(&format!("usage: {} doctor sync [--json]   (same as `{} status --detailed`)", name, name));
-        return Ok(64);
+    match args.get(2).map(|s| s.as_str()) {
+        Some("sync") => cmd_sync_detail(name, has_flag(args, "json")),
+        Some("laptop-facts") => Ok(crate::laptop_facts::cmd_doctor_laptop_facts(has_flag(args, "json"))),
+        _ => {
+            say(&format!("usage: {} doctor sync [--json]   (same as `{} status --detailed`)", name, name));
+            say(&format!("       {} doctor laptop-facts [--json]   (this laptop's system, and whether its disk is encrypted)", name));
+            Ok(64)
+        }
     }
-    cmd_sync_detail(name, has_flag(args, "json"))
 }
 
 fn run_tick(cfg: HxConfig, only: Option<String>, log: Logger, name: &str) -> Result<TickResult, String> {

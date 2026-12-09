@@ -34,6 +34,7 @@ mod home;
 mod js;
 mod jscan;
 mod json;
+mod laptop_facts;
 mod ledger;
 mod logger;
 mod logs;

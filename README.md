@@ -183,6 +183,7 @@ hx start | stop | restart                    # background-mirror service
 hx update                                    # fetch the latest binary, restart daemon
 hx disconnect [--local]                      # forget the device token
 hx uninstall [--purge]                       # remove daemon + binary
+hx doctor laptop-facts [--json]              # this laptop's system, and whether its disk is encrypted
 hx --version
 
 # Foreground (debug):
