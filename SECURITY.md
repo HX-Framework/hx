@@ -84,8 +84,8 @@ against this surface are in scope.
 
 `hx` sends a few facts about the laptop with its key for code and with each
 request for a git password (`src/laptop_facts.rs`): the computer's name, the
-operating system with its version and build, on Linux the distribution and its
-release, and whether the system disk is encrypted. The server decides from them
+operating system with its version and build, on Windows its edition, on Linux
+the distribution and its release, and whether the system disk is encrypted. The server decides from them
 whether the laptop may hold a customer's code. `hx doctor laptop-facts --json`
 prints exactly what is sent; without `--json` it also says how the disk was
 read.

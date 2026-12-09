@@ -12,7 +12,7 @@
 //!   build from `kern.osproductversion` and `kern.osversion`, and FileVault
 //!   from `fdesetup status`.
 //! - Windows: the computer's name, the version and build from `RtlGetVersion`
-//!   and the registry, and BitLocker on the system drive from the BitLocker
+//!   and the registry, the edition from the registry's EditionID, and BitLocker on the system drive from the BitLocker
 //!   library (`FveGetStatusW` in fveapi.dll), or from the shell's
 //!   `System.Volume.BitLockerProtection` when the library cannot answer. Both
 //!   answer a standard user.
@@ -37,6 +37,7 @@ pub struct LaptopFacts {
     pub os: &'static str, // "macos" | "windows" | "linux"
     pub version: String,
     pub build: Option<String>,
+    pub edition: Option<String>, // Windows only: "Home" | "Pro" | "Enterprise" | "Education"
     pub distro: Option<String>,
     pub distro_version: Option<String>,
     pub disk_encrypted: Option<bool>, // None: hx cannot tell
@@ -54,7 +55,7 @@ pub fn read_laptop_facts() -> LaptopFacts {
 
 impl LaptopFacts {
     /// The JSON the server reads:
-    /// `{ "name", "os", "version", "build", "distro", "distroVersion", "diskEncrypted", "encryption" }`.
+    /// `{ "name", "os", "version", "build", "edition", "distro", "distroVersion", "diskEncrypted", "encryption" }`.
     pub fn to_json(&self) -> String {
         self.json().stringify()
     }
@@ -65,6 +66,7 @@ impl LaptopFacts {
             ("os", Json::str(self.os)),
             ("version", Json::str(&self.version)),
             ("build", Json::opt_str(self.build.as_deref())),
+            ("edition", Json::opt_str(self.edition.as_deref())),
             ("distro", Json::opt_str(self.distro.as_deref())),
             ("distroVersion", Json::opt_str(self.distro_version.as_deref())),
             ("diskEncrypted", self.disk_encrypted.map(Json::Bool).unwrap_or(Json::Null)),
@@ -121,6 +123,7 @@ struct System {
     name: String,
     version: String,
     build: Option<String>,
+    edition: Option<String>,
     distro: Option<String>,
     distro_version: Option<String>,
 }
@@ -154,6 +157,7 @@ fn read() -> (LaptopFacts, String) {
         os: system::OS,
         version: sys.version,
         build: sys.build,
+        edition: sys.edition,
         distro: sys.distro,
         distro_version: sys.distro_version,
         disk_encrypted: disk.encrypted,
@@ -190,6 +194,7 @@ mod system {
             name: computer_name().unwrap_or_else(crate::connect::os_hostname),
             version: sysctl_string("kern.osproductversion").unwrap_or_default(),
             build: sysctl_string("kern.osversion"),
+            edition: None,
             distro: None,
             distro_version: None,
         }
@@ -334,7 +339,7 @@ fn run_with_limit(program: &str, args: &[&str], limit: Duration) -> Result<(Opti
 
 #[cfg(windows)]
 mod system {
-    use super::{bitlocker_from_fve_flags, bitlocker_from_shell_value, windows_version, Disk, System};
+    use super::{bitlocker_from_fve_flags, bitlocker_from_shell_value, windows_edition, windows_version, Disk, System};
     use std::ffi::c_void;
 
     pub const OS: &str = "windows";
@@ -402,7 +407,14 @@ mod system {
             Some(ubr) => format!("{}.{}", b, ubr),
             None => b.to_string(),
         });
-        System { name: computer_name().unwrap_or_else(crate::connect::os_hostname), version, build, distro: None, distro_version: None }
+        System {
+            name: computer_name().unwrap_or_else(crate::connect::os_hostname),
+            version,
+            build,
+            edition: reg_string("EditionID").and_then(|id| windows_edition(&id)).map(str::to_string),
+            distro: None,
+            distro_version: None,
+        }
     }
 
     /// A string value of the CurrentVersion key.
@@ -603,45 +615,71 @@ mod system {
     type PsGetPropertyKeyFromName = unsafe extern "system" fn(name: *const u16, key: *mut PropertyKey) -> i32;
     type ShGetPropertyStoreFromParsingName = unsafe extern "system" fn(path: *const u16, bind: *mut c_void, flags: i32, iid: *const Guid, out: *mut *mut c_void) -> i32;
 
-    /// The shell's `System.Volume.BitLockerProtection` for `drive`: the value
-    /// Explorer reads to badge a drive. It runs on a thread of its own, so COM
-    /// starts and ends there.
-    pub fn shell_value(drive: &str) -> Result<i64, String> {
-        let path = format!("{}\\", drive);
-        std::thread::spawn(move || shell_value_here(&path)).join().unwrap_or_else(|_| Err("the shell's read stopped".to_string()))
+    /// The shell's functions this file calls, loaded from System32.
+    struct Shell {
+        clear: PropVariantClear,
+        key_from_name: PsGetPropertyKeyFromName,
+        store_from_path: ShGetPropertyStoreFromParsingName,
     }
 
-    fn shell_value_here(path: &str) -> Result<i64, String> {
-        let missing = |what: &str| format!("this Windows has no {}", what);
-        let co_initialize = system_function("ole32.dll", b"CoInitializeEx\0").ok_or_else(|| missing("CoInitializeEx"))?;
-        let co_uninitialize = system_function("ole32.dll", b"CoUninitialize\0").ok_or_else(|| missing("CoUninitialize"))?;
-        let clear = system_function("ole32.dll", b"PropVariantClear\0").ok_or_else(|| missing("PropVariantClear"))?;
-        let key_from_name = system_function("propsys.dll", b"PSGetPropertyKeyFromName\0").ok_or_else(|| missing("PSGetPropertyKeyFromName"))?;
-        let store_from_path = system_function("shell32.dll", b"SHGetPropertyStoreFromParsingName\0").ok_or_else(|| missing("SHGetPropertyStoreFromParsingName"))?;
-        // SAFETY: each pointer is the named export, whose signature its type spells out.
-        let (co_initialize, co_uninitialize, clear, key_from_name, store_from_path) = unsafe {
-            (
-                std::mem::transmute::<*const c_void, CoInitializeEx>(co_initialize),
-                std::mem::transmute::<*const c_void, CoUninitialize>(co_uninitialize),
-                std::mem::transmute::<*const c_void, PropVariantClear>(clear),
-                std::mem::transmute::<*const c_void, PsGetPropertyKeyFromName>(key_from_name),
-                std::mem::transmute::<*const c_void, ShGetPropertyStoreFromParsingName>(store_from_path),
-            )
-        };
-        // SAFETY: this thread is hx's own; a successful CoInitializeEx is matched below.
-        let initialized = unsafe { co_initialize(std::ptr::null_mut(), COINIT_APARTMENTTHREADED) } >= 0;
-        let read = (|| {
-            let name = wide("System.Volume.BitLockerProtection");
-            let mut key = PropertyKey { fmtid: Guid { data1: 0, data2: 0, data3: 0, data4: [0; 8] }, pid: 0 };
-            // SAFETY: name is null-terminated; key is a PROPERTYKEY.
-            let hr = unsafe { key_from_name(name.as_ptr(), &mut key) };
-            if hr < 0 {
-                return Err(format!("the shell does not know System.Volume.BitLockerProtection (0x{:08X})", hr as u32));
+    /// Runs `read` on a thread of its own, with COM started there and ended
+    /// after it: the shell's property system answers only on such a thread.
+    fn on_com_thread<T: Send + 'static>(read: impl FnOnce(&Shell) -> Result<T, String> + Send + 'static) -> Result<T, String> {
+        std::thread::spawn(move || {
+            let missing = |what: &str| format!("this Windows has no {}", what);
+            let co_initialize = system_function("ole32.dll", b"CoInitializeEx\0").ok_or_else(|| missing("CoInitializeEx"))?;
+            let co_uninitialize = system_function("ole32.dll", b"CoUninitialize\0").ok_or_else(|| missing("CoUninitialize"))?;
+            let clear = system_function("ole32.dll", b"PropVariantClear\0").ok_or_else(|| missing("PropVariantClear"))?;
+            let key_from_name = system_function("propsys.dll", b"PSGetPropertyKeyFromName\0").ok_or_else(|| missing("PSGetPropertyKeyFromName"))?;
+            let store_from_path = system_function("shell32.dll", b"SHGetPropertyStoreFromParsingName\0").ok_or_else(|| missing("SHGetPropertyStoreFromParsingName"))?;
+            // SAFETY: each pointer is the named export, whose signature its type spells out.
+            let (co_initialize, co_uninitialize, shell) = unsafe {
+                (
+                    std::mem::transmute::<*const c_void, CoInitializeEx>(co_initialize),
+                    std::mem::transmute::<*const c_void, CoUninitialize>(co_uninitialize),
+                    Shell {
+                        clear: std::mem::transmute::<*const c_void, PropVariantClear>(clear),
+                        key_from_name: std::mem::transmute::<*const c_void, PsGetPropertyKeyFromName>(key_from_name),
+                        store_from_path: std::mem::transmute::<*const c_void, ShGetPropertyStoreFromParsingName>(store_from_path),
+                    },
+                )
+            };
+            // SAFETY: this thread is hx's own; a successful CoInitializeEx is matched below.
+            let initialized = unsafe { co_initialize(std::ptr::null_mut(), COINIT_APARTMENTTHREADED) } >= 0;
+            let answer = read(&shell);
+            if initialized {
+                // SAFETY: matches the CoInitializeEx above, on the same thread.
+                unsafe { co_uninitialize() };
             }
-            let path16 = wide(path);
+            answer
+        })
+        .join()
+        .unwrap_or_else(|_| Err("the shell's read stopped".to_string()))
+    }
+
+    /// The key of `System.Volume.BitLockerProtection`, which the shell's
+    /// schema names; no header of the Windows SDK holds it.
+    fn bitlocker_key(shell: &Shell) -> Result<PropertyKey, String> {
+        let name = wide("System.Volume.BitLockerProtection");
+        let mut key = PropertyKey { fmtid: Guid { data1: 0, data2: 0, data3: 0, data4: [0; 8] }, pid: 0 };
+        // SAFETY: name is null-terminated; key is a PROPERTYKEY.
+        let hr = unsafe { (shell.key_from_name)(name.as_ptr(), &mut key) };
+        if hr < 0 {
+            return Err(format!("the shell does not know System.Volume.BitLockerProtection (0x{:08X})", hr as u32));
+        }
+        Ok(key)
+    }
+
+    /// The shell's `System.Volume.BitLockerProtection` for `drive`: the value
+    /// Explorer reads to badge a drive.
+    pub fn shell_value(drive: &str) -> Result<i64, String> {
+        let path = format!("{}\\", drive);
+        on_com_thread(move |shell| {
+            let key = bitlocker_key(shell)?;
+            let path16 = wide(&path);
             let mut store: *mut c_void = std::ptr::null_mut();
             // SAFETY: path16 is null-terminated; store receives an IPropertyStore.
-            let hr = unsafe { store_from_path(path16.as_ptr(), std::ptr::null_mut(), GPS_DEFAULT, &IID_IPROPERTYSTORE, &mut store) };
+            let hr = unsafe { (shell.store_from_path)(path16.as_ptr(), std::ptr::null_mut(), GPS_DEFAULT, &IID_IPROPERTYSTORE, &mut store) };
             if hr < 0 || store.is_null() {
                 return Err(format!("the shell could not open {} (0x{:08X})", path, hr as u32));
             }
@@ -655,16 +693,11 @@ mod system {
                 } else {
                     variant_integer(&value).ok_or_else(|| format!("the shell answered no BitLocker value for {} (a value of type {})", path, value.vt))
                 };
-                clear(&mut value);
+                (shell.clear)(&mut value);
                 (methods.release)(store);
                 read
             }
-        })();
-        if initialized {
-            // SAFETY: matches the CoInitializeEx above, on the same thread.
-            unsafe { co_uninitialize() };
-        }
-        read
+        })
     }
 
     /// The integer a PROPVARIANT holds, for the integer types.
@@ -683,17 +716,7 @@ mod system {
 
     #[cfg(test)]
     pub fn shell_key() -> Result<(u32, u16, u16, [u8; 8], u32), String> {
-        let key_from_name = system_function("propsys.dll", b"PSGetPropertyKeyFromName\0").ok_or("this Windows has no PSGetPropertyKeyFromName")?;
-        // SAFETY: the pointer is PSGetPropertyKeyFromName.
-        let key_from_name: PsGetPropertyKeyFromName = unsafe { std::mem::transmute(key_from_name) };
-        let name = wide("System.Volume.BitLockerProtection");
-        let mut key = PropertyKey { fmtid: Guid { data1: 0, data2: 0, data3: 0, data4: [0; 8] }, pid: 0 };
-        // SAFETY: name is null-terminated; key is a PROPERTYKEY.
-        let hr = unsafe { key_from_name(name.as_ptr(), &mut key) };
-        if hr < 0 {
-            return Err(format!("0x{:08X}", hr as u32));
-        }
-        Ok((key.fmtid.data1, key.fmtid.data2, key.fmtid.data3, key.fmtid.data4, key.pid))
+        on_com_thread(|shell| bitlocker_key(shell).map(|k| (k.fmtid.data1, k.fmtid.data2, k.fmtid.data3, k.fmtid.data4, k.pid)))
     }
 }
 
@@ -774,6 +797,28 @@ fn bitlocker_from_shell_value(value: i64) -> Option<(bool, &'static str)> {
     }
 }
 
+/// Windows' edition, from the registry's EditionID, by the dates Microsoft
+/// serves it: "Home" and "Pro" for two years from a version's release,
+/// "Enterprise" and "Education" for three. Pro Education and Pro for
+/// Workstations are served as Pro; LTSC and IoT Enterprise at least as long as
+/// Enterprise. None for any other edition, such as a server's.
+#[cfg(any(windows, test))]
+fn windows_edition(edition_id: &str) -> Option<&'static str> {
+    // N, KN, G, S and other suffixes name the same edition for a market.
+    let id = edition_id.trim();
+    if id.starts_with("Core") {
+        Some("Home")
+    } else if id.starts_with("Professional") {
+        Some("Pro")
+    } else if id.starts_with("Education") {
+        Some("Education")
+    } else if id.starts_with("Enterprise") || id.starts_with("IoTEnterprise") {
+        Some("Enterprise")
+    } else {
+        None
+    }
+}
+
 /// Windows' version as people name it: "11 24H2" (Windows 11, version 24H2),
 /// "10 22H2"; a server's product, "Server 2022 Datacenter 21H2". Windows 11
 /// still calls itself Windows 10 in the registry's ProductName, so 10 and 11
@@ -814,6 +859,7 @@ mod system {
             name: pretty.or_else(|| read_trimmed("/proc/sys/kernel/hostname")).unwrap_or_else(crate::connect::os_hostname),
             version: read_trimmed("/proc/sys/kernel/osrelease").or_else(uname_release).unwrap_or_default(),
             build: None,
+            edition: None,
             distro: os_release_value(&os_release, "ID"),
             distro_version: os_release_value(&os_release, "VERSION_ID"),
         }
@@ -1182,6 +1228,7 @@ mod tests {
             os: "macos",
             version: "15.2".to_string(),
             build: Some("24C101".to_string()),
+            edition: None,
             distro: None,
             distro_version: None,
             disk_encrypted: Some(true),
@@ -1189,10 +1236,25 @@ mod tests {
         };
         assert_eq!(
             facts.to_json(),
-            "{\"name\":\"Ada's MacBook Pro\",\"os\":\"macos\",\"version\":\"15.2\",\"build\":\"24C101\",\"distro\":null,\"distroVersion\":null,\"diskEncrypted\":true,\"encryption\":\"FileVault\"}"
+            "{\"name\":\"Ada's MacBook Pro\",\"os\":\"macos\",\"version\":\"15.2\",\"build\":\"24C101\",\"edition\":null,\"distro\":null,\"distroVersion\":null,\"diskEncrypted\":true,\"encryption\":\"FileVault\"}"
         );
         let unknown = LaptopFacts { disk_encrypted: None, encryption: None, ..facts };
         assert!(unknown.to_json().contains("\"diskEncrypted\":null,\"encryption\":null"));
+        let windows = LaptopFacts {
+            name: "ADA-LAPTOP".to_string(),
+            os: "windows",
+            version: "11 24H2".to_string(),
+            build: Some("26100.2605".to_string()),
+            edition: Some("Enterprise".to_string()),
+            distro: None,
+            distro_version: None,
+            disk_encrypted: Some(true),
+            encryption: Some("BitLocker".to_string()),
+        };
+        assert_eq!(
+            windows.to_json(),
+            "{\"name\":\"ADA-LAPTOP\",\"os\":\"windows\",\"version\":\"11 24H2\",\"build\":\"26100.2605\",\"edition\":\"Enterprise\",\"distro\":null,\"distroVersion\":null,\"diskEncrypted\":true,\"encryption\":\"BitLocker\"}"
+        );
     }
 
     /// The real read on the machine the tests run on: every system's CI runs
@@ -1222,6 +1284,10 @@ mod tests {
             assert!(facts.distro.is_some(), "no distribution");
         } else {
             assert!(facts.build.is_some(), "no build");
+        }
+        // Only Windows has an edition; a server's is none of the four.
+        if facts.os != "windows" {
+            assert_eq!(facts.edition, None);
         }
         assert_eq!(facts.encryption.is_some(), facts.disk_encrypted == Some(true));
         // The read runs at each Allow; a runner is slower than a laptop, so
@@ -1349,6 +1415,35 @@ mod tests {
         assert_eq!(windows_version(Some((6, 3)), Some(9600), None, Some("Client"), None), "6.3");
         assert_eq!(windows_version(None, None, Some("24H2"), None, None), "24H2");
         assert_eq!(windows_version(None, None, None, None, None), "");
+    }
+
+    #[test]
+    fn windows_editions_go_by_how_long_microsoft_serves_them() {
+        for (id, want) in [
+            ("Core", Some("Home")),
+            ("CoreN", Some("Home")),
+            ("CoreSingleLanguage", Some("Home")),
+            ("CoreCountrySpecific", Some("Home")),
+            ("Professional", Some("Pro")),
+            ("ProfessionalN", Some("Pro")),
+            ("ProfessionalEducation", Some("Pro")),
+            ("ProfessionalWorkstation", Some("Pro")),
+            ("Enterprise", Some("Enterprise")),
+            ("EnterpriseN", Some("Enterprise")),
+            ("EnterpriseG", Some("Enterprise")),
+            ("EnterpriseS", Some("Enterprise")),
+            ("IoTEnterprise", Some("Enterprise")),
+            ("IoTEnterpriseS", Some("Enterprise")),
+            ("Education", Some("Education")),
+            ("EducationN", Some("Education")),
+            ("ServerDatacenter", None),
+            ("ServerStandard", None),
+            ("ServerRdsh", None),
+            ("CloudEdition", None),
+            ("", None),
+        ] {
+            assert_eq!(windows_edition(id), want, "{}", id);
+        }
     }
 
     // ── Linux: os-release, mountinfo, LUKS ──────────────────────────────────
