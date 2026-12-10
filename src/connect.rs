@@ -133,7 +133,7 @@ pub fn ensure_device_id() -> Result<String, String> {
 
 // ── Browser ─────────────────────────────────────────────────────────────────
 
-fn is_wsl() -> bool {
+pub fn is_wsl() -> bool {
     if !cfg!(target_os = "linux") {
         return false;
     }
@@ -180,11 +180,12 @@ fn browser_command() -> &'static str {
     "xdg-open"
 }
 
-/// `openBrowser`: best-effort, http(s) only, the URL as one argument.
-pub fn open_browser(url: &str) {
+/// `openBrowser`: best-effort, http(s) only, the URL as one argument. True
+/// when the opener started.
+pub fn open_browser(url: &str) -> bool {
     let lower = url.to_lowercase();
     if !(lower.starts_with("http://") || lower.starts_with("https://")) {
-        return;
+        return false;
     }
     let mut cmd = std::process::Command::new(browser_command());
     cmd.arg(url).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
@@ -199,11 +200,15 @@ pub fn open_browser(url: &str) {
             });
         }
     }
-    if let Ok(child) = cmd.spawn() {
-        std::thread::spawn(move || {
-            let mut child = child;
-            let _ = child.wait();
-        });
+    match cmd.spawn() {
+        Ok(child) => {
+            std::thread::spawn(move || {
+                let mut child = child;
+                let _ = child.wait();
+            });
+            true
+        }
+        Err(_) => false,
     }
 }
 

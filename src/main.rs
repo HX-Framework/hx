@@ -9,7 +9,8 @@
 //! long-running and `--once`, with the `--local` tee), `tick`, `status`
 //! (`--detailed`), `doctor sync`, `backfill`, `reattribute`, `retry`,
 //! `connect` and `disconnect`, the service (`start`, `stop`, `restart`,
-//! `logs`, `uninstall`), `update`, and `ui`.
+//! `logs`, `uninstall`), `update`, and `ui`; and Work Locally's `git setup`,
+//! `git status` and `git-credential`.
 
 mod activity;
 mod artifacts;
@@ -30,10 +31,24 @@ mod daemon_state;
 mod diagnostics;
 mod fsevents;
 mod fsutil;
+mod git_credential;
+mod git_setup;
 mod home;
 mod js;
 mod jscan;
 mod json;
+mod laptop_facts;
+mod laptop_key;
+#[cfg(target_os = "linux")]
+mod laptop_key_linux;
+// The Mac's file also builds for the tests on every Unix: its file logic is
+// checked there with a software stand-in for the Secure Enclave.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+mod laptop_key_macos;
+// The Windows file also builds for the tests on every platform: its
+// conversions are checked there, and its calls into Windows only on Windows.
+#[cfg(any(windows, test))]
+mod laptop_key_windows;
 mod ledger;
 mod logger;
 mod logs;
@@ -65,6 +80,7 @@ mod update;
 mod watch;
 mod watchdog;
 mod winpath;
+mod work_locally;
 mod wtf8;
 
 use std::sync::atomic::AtomicU64;
@@ -109,6 +125,11 @@ fn help(name: &str) {
     say("             --detailed  Full ledger + why anything is waiting (--json too)");
     say("  logs       Tail the daemon's stdout / stderr");
     say("  ui         Open the local HX Client UI (http://localhost:8000; --port, --no-open)");
+    say("");
+    say("Work Locally:");
+    say("  git setup  Let git reach customers' code at git.let.ai with this laptop's key");
+    say("             (--remove takes it out again)");
+    say("  git status Show the key and its chip, this laptop's checks and today's Allows");
     say("");
     say("Maintenance:");
     say("  backfill   Upload tasks + plans for sessions already on disk");
@@ -288,6 +309,10 @@ fn main() {
             logs::tail_logs(n).map(|_| 0)
         }
         Some("ui") => ui_server::cmd_ui(&name, &args),
+        Some("git") => git_setup::cmd_git(&name, &args),
+        // What git runs for a password at the door; it answers on stdout, so
+        // its errors never reach the `error:` line below.
+        Some("git-credential") => git_credential::cmd_git_credential(&name, &args),
         Some("update") => update::cmd_update(&name, &args),
         Some("uninstall") => uninstall::cmd_uninstall(&name, &args),
         None | Some("--help") | Some("-h") | Some("help") => {

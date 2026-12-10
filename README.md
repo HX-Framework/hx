@@ -158,8 +158,9 @@ git clone https://github.com/hx-framework/hx && cd hx
 The gateway URL is optional and defaults to production (`https://let.ai/_api/hx-gateway`).
 Pass your workbench's hx gateway explicitly instead (e.g.
 `./install-from-source.sh https://<your-workbench>/_api/hx-gateway`) to connect to a
-different environment. The script needs only the Rust toolchain ([rustup](https://rustup.rs));
-it offers to install it when it is missing. The web UI comes already built with the source
+different environment. The script needs only the Rust toolchain ([rustup](https://rustup.rs)),
+and on a Mac Xcode's Command Line Tools, which Rust's linker needs there anyway; it offers to
+install Rust when it is missing. The web UI comes already built with the source
 (`ui/dist`, see [Develop](#develop)). The script builds hx (`cargo build --release --locked`),
 installs `target/release/hx` to `~/.let/bin/hx` (ad-hoc code-signing it on macOS), adds
 `~/.let/bin` to your shell's `PATH`, seeds the gateway into `~/.let/hx/config.json`, and
@@ -183,12 +184,49 @@ hx start | stop | restart                    # background-mirror service
 hx update                                    # fetch the latest binary, restart daemon
 hx disconnect [--local]                      # forget the device token
 hx uninstall [--purge]                       # remove daemon + binary
+hx doctor laptop-facts [--json]              # this laptop's system, and whether its disk is encrypted
+hx doctor laptop-key                         # the laptop's key for code: sign and check
 hx --version
+
+# Work Locally:
+hx git setup [--remove]                      # git asks hx for its password at git.let.ai
+hx git status                                # the key, this laptop's checks, today's Allows
 
 # Foreground (debug):
 hx watch [--local] [--once] [--only /abs/path.jsonl]
 hx tick  [--local]                           # one upload pass, exit
 ```
+
+## Work Locally
+
+`hx git setup` lets git on this laptop reach code through `https://git.let.ai`
+with no password of its own to keep. It makes a P-256 key inside the laptop's
+chip (the Secure Enclave on a Mac, the TPM 2.0 chip on Windows and Linux),
+registers its public half with let.ai, and writes these lines into git's
+global settings:
+
+```ini
+[credential "https://git.let.ai"]
+	helper =
+	helper = !hx git-credential
+	useHttpPath = true
+[includeIf "hasconfig:remote.*.url:https://git.let.ai/**"]
+	path = ~/.config/hx/git-identity
+```
+
+From then on, when git needs a password there it runs `hx git-credential get`,
+which asks let.ai for one, signed by the chip's key, for that one repository
+and good for 5 minutes. The first time each day for each repository, let.ai
+first wants a person to press Allow: hx opens the page in the browser and
+prints its code, and git waits. The password lives only in git's memory for
+that one command. The empty `helper =` line keeps every other credential store
+away from `git.let.ai`, and the identity file gives commits in those clones the
+name and no-reply address let.ai returned. Setup needs git 2.36 or newer.
+
+`hx git setup --remove` has let.ai revoke the key and end its Allows, deletes
+the key from the chip, and takes the lines and the identity file out again.
+`--local` with `--door <url>` sets up a local dev stack (`hx connect --local`)
+beside it.
 
 ## Web UI
 
@@ -425,7 +463,10 @@ first.
 
 hx is a Rust crate (stable Rust, 1.80 or later), and building it needs nothing
 else. The web UI that `hx ui` serves is a React app under `ui/src`; its build,
-`ui/dist`, is committed, and every build of hx embeds it.
+`ui/dist`, is committed, and every build of hx embeds it. On a Mac the build also
+compiles one Swift file, `src/laptop_key_macos.swift` (the laptop's key for code,
+see [SECURITY.md](SECURITY.md)), with `swiftc` from Xcode's Command Line Tools,
+which Rust's linker needs on a Mac anyway.
 
 ```sh
 cargo run -- <subcmd>                     # run from source, e.g. cargo run -- status

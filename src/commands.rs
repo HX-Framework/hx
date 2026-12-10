@@ -208,7 +208,7 @@ fn pad_end(s: &str, w: usize) -> String {
 }
 
 #[derive(Clone, Copy)]
-struct TableWidths {
+pub struct TableWidths {
     label: usize,
     value: usize,
 }
@@ -236,7 +236,7 @@ fn locale_is_utf8() -> bool {
 
 /// `printStatusTable`: aligned `Label: value` lines when piped, a dimmed
 /// two-column box on a TTY.
-fn print_status_table(rows: &[Row], min: Option<TableWidths>) {
+pub fn print_status_table(rows: &[Row], min: Option<TableWidths>) {
     if rows.is_empty() {
         return;
     }
@@ -430,13 +430,19 @@ pub fn cmd_sync_detail(name: &str, json: bool) -> Result<i32, String> {
     Ok(if doctor.ok { 0 } else { 1 })
 }
 
-/// `hx doctor sync [--json]`.
+/// `hx doctor sync [--json]`, `hx doctor laptop-facts [--json]`, `hx doctor laptop-key`.
 pub fn cmd_doctor(name: &str, args: &[String]) -> Result<i32, String> {
-    if args.get(2).map(|s| s.as_str()) != Some("sync") {
-        say(&format!("usage: {} doctor sync [--json]   (same as `{} status --detailed`)", name, name));
-        return Ok(64);
+    match args.get(2).map(|s| s.as_str()) {
+        Some("sync") => cmd_sync_detail(name, has_flag(args, "json")),
+        Some("laptop-facts") => Ok(crate::laptop_facts::cmd_doctor_laptop_facts(has_flag(args, "json"))),
+        Some("laptop-key") => crate::laptop_key::cmd_doctor_laptop_key(),
+        _ => {
+            say(&format!("usage: {} doctor sync [--json]   (same as `{} status --detailed`)", name, name));
+            say(&format!("       {} doctor laptop-facts [--json]   (this laptop's system, and whether its disk is encrypted)", name));
+            say(&format!("       {} doctor laptop-key      (make or open the laptop's key for code, sign and check)", name));
+            Ok(64)
+        }
     }
-    cmd_sync_detail(name, has_flag(args, "json"))
 }
 
 fn run_tick(cfg: HxConfig, only: Option<String>, log: Logger, name: &str) -> Result<TickResult, String> {

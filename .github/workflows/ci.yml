@@ -62,7 +62,23 @@ jobs:
       - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
 
+      # The laptop's key for code on Linux lives in a TPM 2.0 chip
+      # (src/laptop_key_linux.rs). Its tests run against swtpm, a software
+      # TPM 2.0, installed on this runner only, and check its signatures with
+      # openssl as well. HX_TEST_SWTPM makes them fail, not skip, when either
+      # cannot run. (The runner's kernel has no vTPM proxy, so swtpm serves a
+      # socket rather than /dev/tpmrm0.)
+      - name: Install a software TPM 2.0 (swtpm)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends swtpm
+          swtpm --version
+          openssl version
+          ls -l /dev/tpm* 2>/dev/null || echo "This runner has no TPM device of its own."
+
       - name: Build and test hx
+        env:
+          HX_TEST_SWTPM: "1"
         run: cargo test --release --locked
 
   # Windows runs as a SEPARATE job, not a matrix leg of the one above: a matrix
@@ -80,3 +96,276 @@ jobs:
 
       - name: Build and test hx
         run: cargo test --release --locked
+
+      # The laptop's key for code lives in the TPM 2.0 chip
+      # (src/laptop_key_windows.rs). Its tests run every NCrypt call against
+      # Windows' software key service, and against the TPM when the machine
+      # has one. GitHub's Windows runners have none, so this prints what a
+      # laptop without one hears; a real laptop runs the same tests on its TPM.
+      - name: The TPM tests, with what they print
+        run: cargo test --release --locked laptop_key_windows -- --nocapture --test-threads=1
+
+      # The laptop checks read BitLocker for real: three small volumes on
+      # virtual disks, one with BitLocker on, one with BitLocker suspended and
+      # one never encrypted. GitHub's Windows images have BitLocker, and a data
+      # volume needs no restart. Each password is made here and never leaves
+      # the runner.
+      - name: BitLocker volumes for the laptop checks
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          function New-TestVolume([string]$Name) {
+            $vhd = Join-Path $env:RUNNER_TEMP "$Name.vhdx"
+            $script = Join-Path $env:RUNNER_TEMP "$Name.diskpart.txt"
+            "create vdisk file=`"$vhd`" maximum=256 type=expandable" | Set-Content -Path $script -Encoding ascii
+            diskpart /s $script | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "diskpart could not make $Name" }
+            $disk = Mount-DiskImage -ImagePath $vhd -PassThru | Get-Disk
+            Initialize-Disk -Number $disk.Number -PartitionStyle GPT
+            $partition = New-Partition -DiskNumber $disk.Number -UseMaximumSize -AssignDriveLetter
+            Format-Volume -Partition $partition -FileSystem NTFS -NewFileSystemLabel $Name -Confirm:$false | Out-Null
+            $letter = (Get-Partition -DiskNumber $disk.Number | Where-Object DriveLetter | Select-Object -First 1).DriveLetter
+            return "${letter}:"
+          }
+          function Protect-TestVolume([string]$Drive) {
+            $password = ConvertTo-SecureString ("ci-" + [guid]::NewGuid().ToString("N")) -AsPlainText -Force
+            Enable-BitLocker -MountPoint $Drive -PasswordProtector -Password $password -UsedSpaceOnly | Out-Null
+            $deadline = (Get-Date).AddMinutes(3)
+            while ((Get-BitLockerVolume -MountPoint $Drive).VolumeStatus -ne "FullyEncrypted") {
+              if ((Get-Date) -gt $deadline) { throw "BitLocker on $Drive did not finish encrypting" }
+              Start-Sleep -Seconds 2
+            }
+          }
+          $on = New-TestVolume "hxon"
+          Protect-TestVolume $on
+          $suspended = New-TestVolume "hxsuspended"
+          Protect-TestVolume $suspended
+          # A data volume's protection is suspended with no restart count, which
+          # only the system drive takes.
+          manage-bde -protectors -disable $suspended | Out-Host
+          if ($LASTEXITCODE -ne 0) { throw "manage-bde could not suspend BitLocker on $suspended" }
+          if ((Get-BitLockerVolume -MountPoint $suspended).ProtectionStatus -ne "Off") { throw "BitLocker on $suspended is still protecting it" }
+          $off = New-TestVolume "hxoff"
+          Get-BitLockerVolume -MountPoint $on, $suspended, $off | Format-Table MountPoint, VolumeStatus, ProtectionStatus, EncryptionPercentage | Out-Host
+          Add-Content -Path $env:GITHUB_ENV -Encoding ascii -Value "HX_TEST_BITLOCKER_ON=$on", "HX_TEST_BITLOCKER_SUSPENDED=$suspended", "HX_TEST_BITLOCKER_OFF=$off"
+
+      - name: The laptop checks read BitLocker, as this runner's administrator
+        run: |
+          whoami
+          cargo test --release --locked laptop_facts -- --include-ignored --nocapture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $exe = cargo test --release --locked --no-run --message-format=json |
+            ForEach-Object { $_ | ConvertFrom-Json } |
+            Where-Object { $_.reason -eq "compiler-artifact" -and $_.profile.test -and $_.executable } |
+            Select-Object -ExpandProperty executable -Last 1
+          if (-not $exe) { throw "cargo named no test binary" }
+          Add-Content -Path $env:GITHUB_ENV -Value "HX_TEST_EXE=$exe"
+
+      # The same tests in a standard user's process, with no administrator
+      # rights: the account hx runs as on a laptop. The BitLocker library
+      # answers it; the shell's property gives it no value here, so the tests
+      # let the shell stay silent then, but never answer wrong.
+      - name: The laptop checks read BitLocker, as a standard user
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          $dir = "C:\hx-standard-user"
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          Copy-Item $env:HX_TEST_EXE "$dir\hx-test.exe"
+          icacls $dir /grant "*S-1-5-32-545:(OI)(CI)M" | Out-Null
+          @(
+            "@echo off",
+            "whoami /groups > `"$dir\groups.txt`" 2>&1",
+            "set HX_TEST_BITLOCKER_ON=$env:HX_TEST_BITLOCKER_ON",
+            "set HX_TEST_BITLOCKER_SUSPENDED=$env:HX_TEST_BITLOCKER_SUSPENDED",
+            "set HX_TEST_BITLOCKER_OFF=$env:HX_TEST_BITLOCKER_OFF",
+            "set HX_TEST_SHELL_MAY_BE_SILENT=1",
+            "`"$dir\hx-test.exe`" laptop_facts --include-ignored --nocapture --test-threads=1 > `"$dir\out.txt`" 2>&1",
+            "echo %ERRORLEVEL% > `"$dir\code.txt`""
+          ) | Set-Content -Path "$dir\run.cmd" -Encoding ascii
+          $password = ConvertTo-SecureString ("Hx-" + [guid]::NewGuid().ToString("N") + "-a1") -AsPlainText -Force
+          New-LocalUser -Name "hxstandard" -Password $password -PasswordNeverExpires | Out-Null
+          Add-LocalGroupMember -Group "Users" -Member "hxstandard" -ErrorAction SilentlyContinue
+          Set-Service -Name seclogon -StartupType Manual
+          Start-Service -Name seclogon
+          $credential = New-Object System.Management.Automation.PSCredential("$env:COMPUTERNAME\hxstandard", $password)
+          Start-Process -FilePath "cmd.exe" -ArgumentList "/c `"$dir\run.cmd`"" -Credential $credential -LoadUserProfile -WorkingDirectory $dir -Wait
+          Get-Content "$dir\groups.txt" | Out-Host
+          Get-Content "$dir\out.txt" | Out-Host
+          if (Select-String -Path "$dir\groups.txt" -Pattern "S-1-5-32-544" -Quiet) { throw "the standard user is an administrator" }
+          $code = (Get-Content "$dir\code.txt" -Raw).Trim()
+          if ($code -ne "0") { throw "the laptop checks failed as a standard user (exit $code)" }
+
+  # The Macs, as separate jobs for the same reason. hx's Mac build compiles a
+  # Swift part, the laptop's key for code in the Secure Enclave
+  # (src/laptop_key_macos.swift). GitHub's Apple silicon runner has a Secure
+  # Enclave, so there the tests and `hx doctor laptop-key` make a real key and
+  # check its signatures; its Intel runner has none, so there the test that
+  # needs one says it skipped, and `hx doctor laptop-key` says why.
+  macos:
+    name: Test (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-latest, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+
+      # The committed ui/dist is embedded: no web UI build here.
+      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+
+      - name: Build and test hx
+        run: cargo test --release --locked
+
+      - name: The Secure Enclave tests, with what they print
+        run: cargo test --release --locked secure_enclave -- --nocapture
+
+      # GitHub's Mac runners are virtual machines with FileVault off: the laptop
+      # checks print what they read there, beside what fdesetup and diskutil
+      # say, and their tests fake the answers a runner cannot give.
+      - name: The laptop checks, with what they read
+        run: |
+          cargo test --release --locked laptop_facts -- --nocapture
+          /usr/bin/fdesetup status || true
+          diskutil apfs list | grep -i -E "filevault|encrypt" || true
+          set +e
+          cargo run --release --locked -- doctor laptop-facts
+          echo "hx doctor laptop-facts ended with $?"
+
+      # hx runs on macOS 11 and later, so the Swift part may load only Swift
+      # libraries macOS 11 has, from /usr/lib/swift and never through @rpath.
+      - name: The Mac build loads on macOS 11
+        run: |
+          cargo build --release --locked
+          otool -L target/release/hx
+          if otool -L target/release/hx | grep -E '@rpath|libswift_Concurrency|libswift_StringProcessing|libswift_RegexParser|libswiftObservation|libswiftSynchronization'; then
+            echo "::error::hx loads a Swift library that macOS 11 does not have"
+            exit 1
+          fi
+          minos="$(otool -l target/release/hx | awk '/LC_BUILD_VERSION/ { f = 1 } f && $1 == "minos" { print $2; exit }')"
+          echo "minimum macOS: $minos"
+          if [ "$minos" != "11.0" ]; then
+            echo "::error::hx needs macOS $minos, not 11.0"
+            exit 1
+          fi
+
+      # With a Secure Enclave: the key is made and signs; a second run opens
+      # the same key, and so does another build of hx, with its own code
+      # signature, as a new version of hx would. Without one: exit 1 and the
+      # reason.
+      - name: hx doctor laptop-key
+        run: |
+          set +e
+          first="$(target/release/hx doctor laptop-key 2>&1)"
+          code=$?
+          set -e
+          echo "$first"
+          if printf '%s\n' "$first" | grep -q "no Secure Enclave"; then
+            if [ "$code" != 1 ]; then
+              echo "::error::a Mac with no Secure Enclave should exit 1, not $code"
+              exit 1
+            fi
+            exit 0
+          fi
+          if [ "$code" != 0 ] || ! printf '%s\n' "$first" | grep -q "made just now"; then
+            echo "::error::hx doctor laptop-key did not make a key (exit $code)"
+            exit 1
+          fi
+          cargo build --locked
+          for hx in target/release/hx target/debug/hx; do
+            again="$("$hx" doctor laptop-key 2>&1)"
+            echo "$again"
+            if ! printf '%s\n' "$again" | grep -q "made earlier" || [ "$(printf '%s\n' "$first" | grep 'Public key:')" != "$(printf '%s\n' "$again" | grep 'Public key:')" ]; then
+              echo "::error::$hx did not open the key the first run made"
+              exit 1
+            fi
+          done
+
+  # The laptop checks read real LUKS disks on Linux: ext4 on LUKS2, LVM on
+  # LUKS1, btrfs on LUKS and btrfs across LUKS and a plain device, a loop
+  # device whose file sits on a plain disk, and plain dm-crypt. The plain
+  # disk is a zram device the job adds, so these answers never depend on
+  # what the runner's own `/` sits on. The key is made here and never
+  # leaves the runner.
+  laptop-checks:
+    name: Laptop checks (ubuntu-latest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+
+      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+
+      - name: LUKS disks for the laptop checks
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq cryptsetup-bin lvm2 btrfs-progs > /dev/null
+          dir="$RUNNER_TEMP/laptop-disks"
+          mkdir -p "$dir"
+          head -c 64 /dev/urandom > "$dir/key"
+          image() { truncate -s "$2" "${3:-$dir}/$1.img"; sudo losetup --find --show "${3:-$dir}/$1.img"; }
+          luks() {
+            dev="$(image "$1" "$2")"
+            sudo cryptsetup luksFormat --batch-mode --type "$3" --pbkdf pbkdf2 --pbkdf-force-iterations 1000 --key-file "$dir/key" "$dev"
+            sudo cryptsetup open --key-file "$dir/key" "$dev" "$1"
+          }
+          mountat() { sudo mkdir -p "$2"; sudo mount ${3:-} "$1" "$2"; }
+          sudo modprobe zram
+          zram="zram$(sudo cat /sys/class/zram-control/hot_add)"
+          echo 512M | sudo tee "/sys/block/$zram/disksize" > /dev/null
+          sudo mkfs.ext4 -q "/dev/$zram"
+          plaindir=/mnt/hx-plain-disk
+          mountat "/dev/$zram" "$plaindir"
+          sudo chown "$(id -u):$(id -g)" "$plaindir"
+          luks hx-luks2 64M luks2
+          sudo mkfs.ext4 -q /dev/mapper/hx-luks2
+          mountat /dev/mapper/hx-luks2 /mnt/hx-luks2
+          luks hx-lvm 64M luks1
+          sudo pvcreate -q /dev/mapper/hx-lvm
+          sudo vgcreate -q hxvg /dev/mapper/hx-lvm
+          sudo lvcreate -q -l 100%FREE -n root hxvg
+          sudo mkfs.ext4 -q /dev/hxvg/root
+          mountat /dev/hxvg/root /mnt/hx-lvm
+          luks hx-btrfs 256M luks2
+          sudo mkfs.btrfs -q -f /dev/mapper/hx-btrfs
+          mountat /dev/mapper/hx-btrfs /mnt/hx-btrfs
+          luks hx-half 256M luks2
+          plain="$(image hx-plain 256M "$plaindir")"
+          sudo mkfs.btrfs -q -f -d single -m single /dev/mapper/hx-half "$plain"
+          mountat /dev/mapper/hx-half /mnt/hx-half "-o device=$plain"
+          loop="$(image hx-loop 64M "$plaindir")"
+          sudo mkfs.ext4 -q "$loop"
+          mountat "$loop" /mnt/hx-loop
+          crypt="$(image hx-plain-crypt 64M)"
+          sudo cryptsetup open --type plain --cipher aes-xts-plain64 --key-size 512 --key-file "$dir/key" "$crypt" hx-plain-crypt
+          sudo mkfs.ext4 -q /dev/mapper/hx-plain-crypt
+          mountat /dev/mapper/hx-plain-crypt /mnt/hx-plain-crypt
+          lsblk -o NAME,TYPE,FSTYPE,MOUNTPOINTS
+          {
+            echo "HX_TEST_LUKS2=/mnt/hx-luks2"
+            echo "HX_TEST_LVM_ON_LUKS1=/mnt/hx-lvm"
+            echo "HX_TEST_BTRFS_ON_LUKS=/mnt/hx-btrfs"
+            echo "HX_TEST_BTRFS_HALF_ON_LUKS=/mnt/hx-half"
+            echo "HX_TEST_LOOP_ON_PLAIN=/mnt/hx-loop"
+            echo "HX_TEST_PLAIN_DM_CRYPT=/mnt/hx-plain-crypt"
+          } >> "$GITHUB_ENV"
+
+      - name: The laptop checks read the disks
+        run: cargo test --locked laptop_facts -- --include-ignored --nocapture
+
+      # The runner's own disk is not encrypted, so the command ends with
+      # exit 1, whether it reads the disk as not encrypted or cannot tell.
+      - name: hx doctor laptop-facts on the runner
+        run: |
+          set +e
+          cargo run --locked -- doctor laptop-facts
+          code=$?
+          if [ "$code" != 1 ]; then
+            echo "::error::expected exit 1 on a runner whose disk is not encrypted, got $code"
+            exit 1
+          fi
