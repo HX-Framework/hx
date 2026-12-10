@@ -17,8 +17,10 @@
 //! The lines go into the person's global git settings through git itself
 //! (`git config --global`), so git's own quoting, locking and choice of file
 //! hold. Setup takes out any earlier copy first, so they are there once
-//! however often it runs. `--remove` has let.ai revoke the key, deletes it
-//! from the chip, and takes the lines and the identity file out.
+//! however often it runs, and the lines it wrote for another door (a local
+//! stack's door that moved), so they are there for one door. `--remove` has
+//! let.ai revoke the key, deletes it from the chip, and takes the lines of
+//! every door and the identity file out.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -131,31 +133,94 @@ pub fn helper_for(local: bool) -> String {
     format!("!{} git-credential{}", crate::bin_name(), if local { " --local" } else { "" })
 }
 
+/// The identity file `hx git setup` names: let.ai's, or a local stack's.
+pub fn identity_for(local: bool) -> &'static str {
+    if local {
+        LOCAL_IDENTITY_PATH
+    } else {
+        IDENTITY_PATH
+    }
+}
+
+/// Take one section out of the global settings. True when it was there.
+fn remove_section(git: &Git, section: &str) -> Result<bool, String> {
+    let out = git.run(&["config", "--global", "--remove-section", section])?;
+    if out.status.success() {
+        Ok(true)
+    } else if String::from_utf8_lossy(&out.stderr).contains("no such section") {
+        Ok(false)
+    } else {
+        Err(git_failure(&out))
+    }
+}
+
 /// Take the door's sections out of the global settings. True when there was one.
 pub fn remove_config(git: &Git, door: &str) -> Result<bool, String> {
     let mut removed = false;
     for section in [credential_section(door), identity_section(door)] {
-        let out = git.run(&["config", "--global", "--remove-section", &section])?;
-        if out.status.success() {
-            removed = true;
-        } else if !String::from_utf8_lossy(&out.stderr).contains("no such section") {
-            return Err(git_failure(&out));
-        }
+        removed |= remove_section(git, &section)?;
     }
     Ok(removed)
 }
 
+/// The sections of the global settings that setup wrote for another door
+/// with the same helper line, as (door, section): a `credential.<door>`
+/// section that holds `lines.helper`, and an includeIf for `<door>/**` that
+/// names `lines.identity`. A section the person wrote holds neither, and the
+/// lines of the other connection (let.ai's or a local stack's) have a helper
+/// line and an identity file of their own.
+fn other_doors(git: &Git, lines: &ConfigLines) -> Result<Vec<(String, String)>, String> {
+    let out = git.run(&["config", "--global", "--null", "--get-regexp", "^(credential|includeif)\\..+\\.(helper|path)$"])?;
+    // 1: no such key, or no global settings at all.
+    if !out.status.success() && out.status.code() != Some(1) {
+        return Err(git_failure(&out));
+    }
+    let mut found: Vec<(String, String)> = Vec::new();
+    // `key\nvalue\0` for each line; git writes the section's own name in lower case.
+    for entry in out.stdout.split(|b| *b == 0) {
+        let entry = String::from_utf8_lossy(entry);
+        let (key, value) = entry.split_once('\n').unwrap_or((&entry, ""));
+        let credential = key.strip_prefix("credential.").and_then(|r| r.strip_suffix(".helper")).filter(|_| value == lines.helper);
+        let identity = key.strip_prefix("includeif.hasconfig:remote.*.url:").and_then(|r| r.strip_suffix("/**.path")).filter(|_| value == lines.identity);
+        let found_here = match (credential, identity) {
+            (Some(door), _) => (door.to_string(), credential_section(door)),
+            (_, Some(door)) => (door.to_string(), identity_section(door)),
+            _ => continue,
+        };
+        if found_here.0 != lines.door && !found.contains(&found_here) {
+            found.push(found_here);
+        }
+    }
+    Ok(found)
+}
+
+/// Take out what `other_doors` found. Returns the doors where git asked hx
+/// for a password until now, each once.
+fn remove_sections(git: &Git, sections: Vec<(String, String)>) -> Result<Vec<String>, String> {
+    let mut asked: Vec<String> = Vec::new();
+    for (door, section) in sections {
+        if remove_section(git, &section)? && section.starts_with("credential.") && !asked.contains(&door) {
+            asked.push(door);
+        }
+    }
+    Ok(asked)
+}
+
 /// Write the door's lines once: any earlier copy goes first, so the sections
-/// also come last in the file, after any helper set for every address.
-pub fn write_config(git: &Git, lines: &ConfigLines) -> Result<(), String> {
+/// also come last in the file, after any helper set for every address. The
+/// lines setup wrote with the same helper for any other door go too, so git
+/// asks hx at one door for each connection. Returns the other doors where
+/// git asked hx until now.
+pub fn write_config(git: &Git, lines: &ConfigLines) -> Result<Vec<String>, String> {
     remove_config(git, lines.door)?;
+    let others = remove_sections(git, other_doors(git, lines)?)?;
     let credential = credential_section(lines.door);
     let helper = format!("{}.helper", credential);
     git.ok(&["config", "--global", "--add", &helper, ""])?;
     git.ok(&["config", "--global", "--add", &helper, lines.helper])?;
     git.ok(&["config", "--global", &format!("{}.useHttpPath", credential), "true"])?;
     git.ok(&["config", "--global", &format!("{}.path", identity_section(lines.door)), lines.identity])?;
-    Ok(())
+    Ok(others)
 }
 
 /// The identity file the door's includeIf names, as git expands its `~`;
@@ -332,16 +397,16 @@ pub fn setup_laptop(git: &Git, lane: &Lane, key: &dyn LaptopKey, facts: &LaptopF
         return Err(why);
     }
     let registered = register_key(lane, key, &facts.to_json())?;
-    let identity = if lane.local { LOCAL_IDENTITY_PATH } else { IDENTITY_PATH };
-    write_config(git, &ConfigLines { door, helper: &helper_for(lane.local), identity })?;
+    let others = write_config(git, &ConfigLines { door, helper: &helper_for(lane.local), identity: identity_for(lane.local) })?;
     let file = identity_file(git, door)?.ok_or("git did not keep the identity line.")?;
     write_identity(git, &file, &registered.name, &registered.email)?;
     let saved = Saved { key_id: registered.key_id, chip: key.chip().to_string(), door: door.to_string(), gateway: lane.gateway.clone() };
-    let lines = vec![
+    let mut lines = vec![
         format!("The key for code is in {}.", chip_place(key.chip())),
         format!("This laptop: {}.", checks_words(facts)),
         format!("git asks {} for its password at {} from now on.", crate::bin_name(), door),
     ];
+    lines.extend(others.iter().map(|other| format!("git no longer asks {} for a password at {}.", crate::bin_name(), other)));
     Ok((saved, lines))
 }
 
@@ -394,30 +459,46 @@ fn cmd_setup(name: &str, args: &[String]) -> Result<i32, String> {
 
 // ── hx git setup --remove ───────────────────────────────────────────────────
 
-/// Take the door's lines and the identity file out. True when there was anything to take.
-pub fn remove_laptop(git: &Git, door: &str) -> Result<bool, String> {
-    let identity = identity_file(git, door).ok().flatten();
-    let removed = remove_config(git, door)?;
+/// Take the door's lines and the identity file out, and the lines setup
+/// wrote with the same helper for any other door. Returns whether the door
+/// had anything to take, and the other doors where git asked hx until now.
+pub fn remove_laptop(git: &Git, lines: &ConfigLines) -> Result<(bool, Vec<String>), String> {
+    let others = other_doors(git, lines)?;
+    // The identity files the includeIfs name, read while they are there.
+    let identity = identity_file(git, lines.door).ok().flatten();
+    let mut other_files: Vec<PathBuf> = Vec::new();
+    for (door, _) in &others {
+        if let Some(p) = identity_file(git, door).ok().flatten() {
+            other_files.push(p);
+        }
+    }
+    let removed = remove_config(git, lines.door)?;
+    let gone = remove_sections(git, others)?;
     let had_identity = match identity {
         Some(p) => fs::remove_file(&p).is_ok(),
         None => false,
     };
-    Ok(removed || had_identity)
+    for p in other_files {
+        let _ = fs::remove_file(&p);
+    }
+    Ok((removed || had_identity, gone))
 }
 
 /// `--remove`, in its order: let.ai revokes the key setup registered, the
 /// key leaves the chip (unless git still uses it at `other_door`, set up
-/// beside this one), then git's lines and the identity file go. When let.ai
-/// cannot be told, the key is deleted all the same. Returns the lines to say,
-/// and whether the chip refused to delete the key.
+/// beside this one), then git's lines and the identity file go, at
+/// `config.door` and at any other door setup wrote them for with the same
+/// helper. When let.ai cannot be told, the key is deleted all the same.
+/// Returns the lines to say, and whether the chip refused to delete the key.
 pub fn remove_everything(
     git: &Git,
-    door: &str,
+    config: &ConfigLines,
     lane: Result<&Lane, &str>,
     saved: Option<&Saved>,
     other_door: Option<&str>,
     delete_key: &dyn Fn() -> Result<(), String>,
 ) -> Result<(Vec<String>, bool), String> {
+    let door = config.door;
     let mut lines = Vec::new();
     let mut failed = false;
     if let Some(s) = saved {
@@ -444,12 +525,13 @@ pub fn remove_everything(
             }
         },
     }
-    let removed = remove_laptop(git, door)?;
+    let (removed, others) = remove_laptop(git, config)?;
     lines.push(if removed || saved.is_some() {
         format!("git no longer asks {} for a password at {}.", crate::bin_name(), door)
     } else {
         format!("Work Locally was not set up for {} on this laptop.", door)
     });
+    lines.extend(others.iter().map(|other| format!("git no longer asks {} for a password at {}.", crate::bin_name(), other)));
     Ok((lines, failed))
 }
 
@@ -463,7 +545,9 @@ fn cmd_remove(args: &[String], local: bool) -> Result<i32, String> {
         Err(_) => Err("This laptop is not connected to let.ai."),
     };
     let other_door = read_saved(!local).map(|s| s.door);
-    let (lines, failed) = remove_everything(&git, &door, lane, saved.as_ref(), other_door.as_deref(), &delete_laptop_key)?;
+    let helper = helper_for(local);
+    let config = ConfigLines { door: &door, helper: &helper, identity: identity_for(local) };
+    let (lines, failed) = remove_everything(&git, &config, lane, saved.as_ref(), other_door.as_deref(), &delete_laptop_key)?;
     remove_saved(local);
     for line in lines {
         say(&line);
@@ -654,8 +738,13 @@ pub mod tests {
 
     const DOC_LINES: &str = "[credential \"https://git.let.ai\"]\n\thelper = \n\thelper = !hx git-credential\n\tuseHttpPath = true\n[includeIf \"hasconfig:remote.*.url:https://git.let.ai/**\"]\n\tpath = ~/.config/hx/git-identity\n";
 
+    /// The lines of the doc comment: let.ai's door, its helper, its identity file.
+    fn doc() -> ConfigLines<'static> {
+        ConfigLines { door: DOOR, helper: "!hx git-credential", identity: IDENTITY_PATH }
+    }
+
     fn doc_lines(git: &Git) -> Result<(), String> {
-        write_config(git, &ConfigLines { door: DOOR, helper: "!hx git-credential", identity: IDENTITY_PATH })
+        write_config(git, &doc()).map(|_| ())
     }
 
     #[test]
@@ -711,11 +800,11 @@ pub mod tests {
         assert_eq!(file, sb.home().join(".config").join("hx").join("git-identity"));
         write_identity(&sb.git, &file, "Ada Lovelace", "ada.lovelace@noreply.example.com").unwrap();
         assert!(file.exists());
-        assert!(remove_laptop(&sb.git, DOOR).unwrap());
+        assert_eq!(remove_laptop(&sb.git, &doc()).unwrap(), (true, vec![]));
         assert_eq!(sb.global_config(), "[user]\n\tname = Ada\n");
         assert!(!file.exists());
         // Nothing left: a second remove says so and changes nothing.
-        assert!(!remove_laptop(&sb.git, DOOR).unwrap());
+        assert_eq!(remove_laptop(&sb.git, &doc()).unwrap(), (false, vec![]));
         assert_eq!(sb.global_config(), "[user]\n\tname = Ada\n");
     }
 
@@ -746,7 +835,7 @@ pub mod tests {
             order.borrow_mut().push((letai.seen.lock().unwrap().len(), sb.global_config().contains("git-credential")));
             Ok(())
         };
-        let (lines, failed) = remove_everything(&sb.git, DOOR, Ok(&lane), Some(&saved_at(&letai.url)), None, &delete).unwrap();
+        let (lines, failed) = remove_everything(&sb.git, &doc(), Ok(&lane), Some(&saved_at(&letai.url)), None, &delete).unwrap();
         assert_eq!(
             lines,
             vec![
@@ -784,13 +873,13 @@ pub mod tests {
             deleted.set(true);
             Ok(())
         };
-        let (lines, failed) = remove_everything(&sb.git, DOOR, Ok(&lane), Some(&saved_at(&closed)), None, &delete).unwrap();
+        let (lines, failed) = remove_everything(&sb.git, &doc(), Ok(&lane), Some(&saved_at(&closed)), None, &delete).unwrap();
         assert_eq!(lines[0], "let.ai did not answer. This laptop's key stays listed at let.ai until someone presses Disconnect in Settings \u{203a} Devices.");
         assert!(deleted.get() && !failed);
         assert_eq!(sb.global_config(), "");
         // Not connected at all: the same, in its own words.
         set_up(&sb);
-        let (lines, _) = remove_everything(&sb.git, DOOR, Err("This laptop is not connected to let.ai."), Some(&saved_at(&closed)), None, &delete).unwrap();
+        let (lines, _) = remove_everything(&sb.git, &doc(), Err("This laptop is not connected to let.ai."), Some(&saved_at(&closed)), None, &delete).unwrap();
         assert!(lines[0].starts_with("This laptop is not connected to let.ai. This laptop's key stays listed"), "{}", lines[0]);
         // A let.ai with no such route answers 404 in no words of its own: it was not told either.
         set_up(&sb);
@@ -798,7 +887,7 @@ pub mod tests {
             (404, "{\"message\":\"Route POST:/api/hx-gateway/git/key/remove not found\",\"error\":\"Not Found\",\"statusCode\":404}".to_string())
         });
         let lane = Lane { gateway: old.url.clone(), token: "device-token".into(), local: false };
-        let (lines, _) = remove_everything(&sb.git, DOOR, Ok(&lane), Some(&saved_at(&old.url)), None, &delete).unwrap();
+        let (lines, _) = remove_everything(&sb.git, &doc(), Ok(&lane), Some(&saved_at(&old.url)), None, &delete).unwrap();
         assert_eq!(lines[0], "This let.ai cannot revoke a key yet. This laptop's key stays listed at let.ai until someone presses Disconnect in Settings \u{203a} Devices.");
     }
 
@@ -817,7 +906,7 @@ pub mod tests {
             deleted.set(true);
             Ok(())
         };
-        let (lines, failed) = remove_everything(&sb.git, DOOR, Ok(&lane), Some(&saved_at(&letai.url)), None, &delete).unwrap();
+        let (lines, failed) = remove_everything(&sb.git, &doc(), Ok(&lane), Some(&saved_at(&letai.url)), None, &delete).unwrap();
         assert_eq!(
             lines,
             vec![
@@ -840,11 +929,11 @@ pub mod tests {
         let letai = stand_in::start("t", None, |_, _| (200, "{\"revoked\":true}".to_string()));
         let lane = Lane { gateway: letai.url.clone(), token: "t".into(), local: false };
         let never = || -> Result<(), String> { panic!("the key another setup uses was deleted") };
-        let (lines, _) = remove_everything(&sb.git, DOOR, Ok(&lane), Some(&saved_at(&letai.url)), Some("http://localhost:8787"), &never).unwrap();
+        let (lines, _) = remove_everything(&sb.git, &doc(), Ok(&lane), Some(&saved_at(&letai.url)), Some("http://localhost:8787"), &never).unwrap();
         assert_eq!(lines[1], "The key for code stays in this Mac's Secure Enclave: git still uses it at http://localhost:8787.");
         set_up(&sb);
         let refuses = || -> Result<(), String> { Err("the Secure Enclave refused".to_string()) };
-        let (lines, failed) = remove_everything(&sb.git, DOOR, Ok(&lane), Some(&saved_at(&letai.url)), None, &refuses).unwrap();
+        let (lines, failed) = remove_everything(&sb.git, &doc(), Ok(&lane), Some(&saved_at(&letai.url)), None, &refuses).unwrap();
         assert!(failed);
         assert_eq!(lines[1], "The key for code could not be deleted from this Mac's Secure Enclave: the Secure Enclave refused");
         assert_eq!(sb.global_config(), "", "git's lines go all the same");
@@ -857,7 +946,7 @@ pub mod tests {
         }
         let sb = Sandbox::new("remove-nothing");
         let ok = || Ok(());
-        let (lines, failed) = remove_everything(&sb.git, DOOR, Err("unused"), None, None, &ok).unwrap();
+        let (lines, failed) = remove_everything(&sb.git, &doc(), Err("unused"), None, None, &ok).unwrap();
         assert_eq!(lines, vec!["Work Locally was not set up for https://git.let.ai on this laptop."]);
         assert!(!failed);
     }
@@ -951,6 +1040,92 @@ pub mod tests {
             sb.global_config(),
             "[credential \"http://localhost:8787\"]\n\thelper = \n\thelper = !hx git-credential --local\n\tuseHttpPath = true\n[includeIf \"hasconfig:remote.*.url:http://localhost:8787/**\"]\n\tpath = ~/.config/hx/git-identity-local\n"
         );
+    }
+
+    /// The lines setup writes at a door, with its helper and identity file.
+    fn written(door: &str, helper: &str, identity: &str) -> String {
+        format!("[credential \"{d}\"]\n\thelper = \n\thelper = {h}\n\tuseHttpPath = true\n[includeIf \"hasconfig:remote.*.url:{d}/**\"]\n\tpath = {i}\n", d = door, h = helper, i = identity)
+    }
+
+    /// A local stack's lines at a door.
+    fn local_lines(door: &str) -> String {
+        written(door, "!hx git-credential --local", LOCAL_IDENTITY_PATH)
+    }
+
+    /// The person's own settings, which hx never takes out: a helper for
+    /// another address, and an includeIf of their own.
+    const OWN: &str = "[user]\n\tname = Ada\n[credential \"https://github.com\"]\n\thelper = osxkeychain\n[includeIf \"hasconfig:remote.*.url:https://github.com/**\"]\n\tpath = ~/.config/git/work\n";
+
+    #[test]
+    fn setup_at_a_new_door_takes_out_the_lines_it_wrote_for_the_old_one() {
+        if usable_git().is_none() {
+            return;
+        }
+        let sb = Sandbox::new("move");
+        assert_eq!(written(DOOR, "!hx git-credential", IDENTITY_PATH), DOC_LINES);
+        // let.ai's door, and a local stack's door as an earlier setup left it,
+        // with an includeIf whose credential section is already gone.
+        let orphan = "[includeIf \"hasconfig:remote.*.url:http://localhost:8786/**\"]\n\tpath = ~/.config/hx/git-identity-local\n";
+        fs::write(sb.home().join(".gitconfig"), format!("{}{}{}{}", OWN, DOC_LINES, local_lines("http://localhost:8787"), orphan)).unwrap();
+        let key = TestKey::generate();
+        let letai = stand_in::start("t", None, |_, _| (200, "{\"keyId\":\"k\",\"identity\":{\"name\":\"Dev\",\"email\":\"dev@noreply.example.com\"}}".to_string()));
+        let lane = Lane { gateway: letai.url.clone(), token: "t".to_string(), local: true };
+        let (_, lines) = setup_laptop(&sb.git, &lane, &key, &facts(Some(true)), "http://localhost:8788").unwrap();
+        assert_eq!(
+            lines,
+            vec![
+                "The key for code is in this laptop's TPM 2.0 chip.",
+                "This laptop: disk encrypted (FileVault), macOS 15.2.",
+                "git asks hx for its password at http://localhost:8788 from now on.",
+                "git no longer asks hx for a password at http://localhost:8787.",
+            ]
+        );
+        // The local stack's lines are there for its new door alone; let.ai's door and the person's own stay.
+        assert_eq!(sb.global_config(), format!("{}{}{}", OWN, DOC_LINES, local_lines("http://localhost:8788")));
+        // Setup again at the same door has nothing else to take out.
+        let (_, lines) = setup_laptop(&sb.git, &lane, &key, &facts(Some(true)), "http://localhost:8788").unwrap();
+        assert_eq!(lines.len(), 3);
+        // let.ai's own door moves the same way, and leaves the local stack's lines.
+        let moved = ConfigLines { door: "https://git.example.com", helper: "!hx git-credential", identity: IDENTITY_PATH };
+        assert_eq!(write_config(&sb.git, &moved).unwrap(), vec![DOOR.to_string()]);
+        assert_eq!(
+            sb.global_config(),
+            format!("{}{}{}", OWN, local_lines("http://localhost:8788"), written("https://git.example.com", "!hx git-credential", IDENTITY_PATH))
+        );
+    }
+
+    #[test]
+    fn remove_takes_out_the_lines_of_every_door_setup_wrote() {
+        if usable_git().is_none() {
+            return;
+        }
+        let sb = Sandbox::new("remove-doors");
+        // As an earlier hx left it after setup at two doors of a local stack in turn, beside let.ai's.
+        fs::write(sb.home().join(".gitconfig"), format!("{}{}{}{}", OWN, DOC_LINES, local_lines("http://localhost:8787"), local_lines("http://localhost:8788"))).unwrap();
+        let hx_config = sb.home().join(".config").join("hx");
+        fs::create_dir_all(&hx_config).unwrap();
+        fs::write(hx_config.join("git-identity"), "[user]\n\tname = Ada\n").unwrap();
+        fs::write(hx_config.join("git-identity-local"), "[user]\n\tname = Dev\n").unwrap();
+        let letai = stand_in::start("t", None, |_, _| (200, "{\"revoked\":true}".to_string()));
+        let lane = Lane { gateway: letai.url.clone(), token: "t".into(), local: true };
+        let saved = Saved { key_id: "key-8".into(), chip: "secure-enclave".into(), door: "http://localhost:8788".into(), gateway: letai.url.clone() };
+        let local = ConfigLines { door: "http://localhost:8788", helper: "!hx git-credential --local", identity: LOCAL_IDENTITY_PATH };
+        let keep = || -> Result<(), String> { panic!("the key let.ai's door still uses was deleted") };
+        let (lines, failed) = remove_everything(&sb.git, &local, Ok(&lane), Some(&saved), Some(DOOR), &keep).unwrap();
+        assert_eq!(
+            lines,
+            vec![
+                "let.ai revoked this laptop's key and ended its Allows.",
+                "The key for code stays in this Mac's Secure Enclave: git still uses it at https://git.let.ai.",
+                "git no longer asks hx for a password at http://localhost:8788.",
+                "git no longer asks hx for a password at http://localhost:8787.",
+            ]
+        );
+        assert!(!failed);
+        // let.ai's door, its identity file and the person's own settings stay.
+        assert_eq!(sb.global_config(), format!("{}{}", OWN, DOC_LINES));
+        assert!(hx_config.join("git-identity").exists());
+        assert!(!hx_config.join("git-identity-local").exists());
     }
 
     #[test]

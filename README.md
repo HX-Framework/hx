@@ -218,15 +218,19 @@ From then on, when git needs a password there it runs `hx git-credential get`,
 which asks let.ai for one, signed by the chip's key, for that one repository
 and good for 5 minutes. The first time each day for each repository, let.ai
 first wants a person to press Allow: hx opens the page in the browser and
-prints its code, and git waits. The password lives only in git's memory for
-that one command. The empty `helper =` line keeps every other credential store
-away from `git.let.ai`, and the identity file gives commits in those clones the
-name and no-reply address let.ai returned. Setup needs git 2.36 or newer.
+prints its code, and git waits. If let.ai cannot answer while git waits (it
+answers 5xx, or cannot be reached), hx asks again, a little later each time,
+until the wait ends. The password lives only in git's memory for that one
+command. The empty `helper =` line keeps every other credential store away from
+`git.let.ai`, and the identity file gives commits in those clones the name and
+no-reply address let.ai returned. Setup needs git 2.36 or newer.
 
 `hx git setup --remove` has let.ai revoke the key and end its Allows, deletes
 the key from the chip, and takes the lines and the identity file out again.
 `--local` with `--door <url>` sets up a local dev stack (`hx connect --local`)
-beside it.
+beside it. Each of the two has one door: setup at a new address takes out the
+lines hx wrote for the earlier one, and `--remove` takes out the lines of every
+door it set up.
 
 ## Web UI
 

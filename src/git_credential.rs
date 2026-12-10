@@ -19,11 +19,13 @@
 //!
 //! When let.ai first wants a person to press Allow, hx opens the Allow page
 //! in the browser, prints its code on stderr, and asks again every `pollMs`
-//! until the answer comes or `waitUntil` passes; git waits meanwhile. The
-//! password lives only in git's memory for that one command: hx writes it
-//! nowhere. `store` and `erase` do nothing. An error is one line on stderr,
-//! which git shows, and `quit=1` on stdout, so git asks nobody else for a
-//! password the door would refuse.
+//! until the answer comes or `waitUntil` passes; git waits meanwhile. An ask
+//! let.ai cannot answer during that wait (it answers 5xx, or cannot be
+//! reached) is made again, a little later each time, until `waitUntil`; a
+//! 4xx ends the wait with let.ai's words. The password lives only in git's
+//! memory for that one command: hx writes it nowhere. `store` and `erase` do
+//! nothing. An error is one line on stderr, which git shows, and `quit=1` on
+//! stdout, so git asks nobody else for a password the door would refuse.
 
 use std::io::{Read, Write};
 use std::time::{Duration, Instant};
@@ -157,6 +159,13 @@ fn allow_deadline(wait_until: &str, started: Instant) -> Instant {
     }
 }
 
+/// How long hx waits before it asks again after `failed` asks in a row that
+/// let.ai could not answer: the poll interval, doubled for each failed ask
+/// after the first, at most `POLL_MAX_MS`.
+fn retry_delay(poll: Duration, failed: u32) -> Duration {
+    poll.saturating_mul(1 << failed.saturating_sub(1).min(16)).min(Duration::from_millis(POLL_MAX_MS))
+}
+
 /// `get`: a password for the repository git names, or None when git asks
 /// about another address.
 pub fn get(asker: &Asker, request: &Request, err: &mut dyn Write) -> Result<Option<Answer>, String> {
@@ -171,8 +180,32 @@ pub fn get(asker: &Asker, request: &Request, err: &mut dyn Write) -> Result<Opti
         .ok_or_else(|| format!("git did not say which repository it wants. Run `{} git setup` again.", name))?;
     let started = Instant::now();
     let mut told: Option<String> = None;
+    // Once let.ai wants an Allow: when hx stops waiting, and how often it asks.
+    let mut waiting: Option<(Instant, Duration)> = None;
+    let mut failed: u32 = 0;
     loop {
-        match ask_password(asker.lane, asker.key, &asker.saved.key_id, &path, &asker.facts_json)? {
+        let answer = match ask_password(asker.lane, asker.key, &asker.saved.key_id, &path, &asker.facts_json) {
+            Ok(answer) => answer,
+            Err(e) => {
+                // While hx waits for an Allow, a let.ai that could not answer
+                // (a restart, a dropped connection) is asked again, a little
+                // later each time, until the wait ends. Anything else, and
+                // any failure before the wait, ends git's command at once.
+                let (until, poll) = match waiting {
+                    Some(w) if e.transient => w,
+                    _ => return Err(e.message),
+                };
+                let left = until.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(e.message);
+                }
+                failed += 1;
+                std::thread::sleep(retry_delay(poll, failed).min(left));
+                continue;
+            }
+        };
+        failed = 0;
+        match answer {
             PasswordAnswer::Ok { username, password, expires_at } => {
                 let expiry_utc = chrono::DateTime::parse_from_rfc3339(&expires_at).ok().map(|t| t.timestamp());
                 return Ok(Some(Answer { username, password, expiry_utc }));
@@ -189,11 +222,13 @@ pub fn get(asker: &Asker, request: &Request, err: &mut dyn Write) -> Result<Opti
                     told = Some(code);
                 }
                 let until = allow_deadline(&wait_until, started);
+                let poll = Duration::from_millis(poll_ms.clamp(POLL_MIN_MS, POLL_MAX_MS));
+                waiting = Some((until, poll));
                 let now = Instant::now();
                 if now >= until {
                     return Err("nobody pressed Allow in time. Run the git command again to ask once more.".to_string());
                 }
-                std::thread::sleep(Duration::from_millis(poll_ms.clamp(POLL_MIN_MS, POLL_MAX_MS)).min(until - now));
+                std::thread::sleep(poll.min(until - now));
             }
         }
     }
@@ -442,6 +477,88 @@ mod tests {
         });
         let run = run_get(&letai, &key, WIDGETS);
         assert_eq!(run.result.unwrap_err(), "This laptop's disk is not encrypted. Turn on FileVault, then run git again.");
+    }
+
+    fn allow_until(wait_until: &str) -> (u16, String) {
+        (200, format!("{{\"state\":\"allow\",\"url\":\"https://example.com/allow/3\",\"code\":\"CCCC-DDDD\",\"pollMs\":100,\"waitUntil\":\"{}\"}}", wait_until))
+    }
+
+    const OK: &str = "{\"state\":\"ok\",\"username\":\"ada@example.com\",\"password\":\"wlp1_test\",\"expiresAt\":\"2026-12-10T08:10:00Z\"}";
+
+    #[test]
+    fn get_asks_again_when_let_ai_cannot_answer_while_it_waits_for_allow() {
+        let key = TestKey::generate();
+        let wait_until = in_secs(60);
+        let letai = stand_in::start("device-token", Some(key.public_point()), move |_, before| match before {
+            0 => allow_until(&wait_until),
+            // let.ai restarts: an error, a connection that drops, the proxy's own page.
+            1 => (500, "{\"error\":\"Internal Server Error\"}".to_string()),
+            2 => (0, String::new()),
+            3 => (502, "<html>bad gateway</html>".to_string()),
+            _ => (200, OK.to_string()),
+        });
+        let run = run_get(&letai, &key, WIDGETS);
+        assert_eq!(run.result.unwrap().unwrap().password, "wlp1_test");
+        assert_eq!(run.opened, vec!["https://example.com/allow/3".to_string()], "the Allow page opens once");
+        assert_eq!(run.err, "hx: allow this laptop in your browser. Code CCCC-DDDD\n");
+        let seen = letai.seen.lock().unwrap();
+        assert_eq!(seen.len(), 5);
+        let nonces: std::collections::HashSet<String> = seen.iter().map(|s| s.json().get_string("nonce").unwrap()).collect();
+        assert_eq!(nonces.len(), 5, "each ask again is signed anew");
+    }
+
+    #[test]
+    fn get_ends_the_wait_at_a_4xx_with_let_ais_words() {
+        let key = TestKey::generate();
+        let wait_until = in_secs(60);
+        // The device was disconnected while git waited.
+        let letai = stand_in::start("device-token", Some(key.public_point()), move |_, before| match before {
+            0 => allow_until(&wait_until),
+            _ => (401, "{\"error\":\"invalid or revoked token\"}".to_string()),
+        });
+        let started = Instant::now();
+        let run = run_get(&letai, &key, WIDGETS);
+        assert_eq!(run.result.unwrap_err(), "let.ai no longer knows this laptop's connection. Run `hx connect`, then `hx git setup`.");
+        assert_eq!(letai.seen.lock().unwrap().len(), 2);
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn get_gives_up_on_a_let_ai_that_stays_down_when_the_wait_ends() {
+        let key = TestKey::generate();
+        // At least a second from now: `in_secs` keeps whole seconds.
+        let wait_until = in_secs(2);
+        let letai = stand_in::start("device-token", Some(key.public_point()), move |_, before| match before {
+            0 => allow_until(&wait_until),
+            _ => (503, "{\"error\":\"let.ai is starting. Run git again in a minute.\"}".to_string()),
+        });
+        let started = Instant::now();
+        let run = run_get(&letai, &key, WIDGETS);
+        assert_eq!(run.result.unwrap_err(), "let.ai is starting. Run git again in a minute.");
+        assert!(started.elapsed() < Duration::from_secs(6));
+        let asks = letai.seen.lock().unwrap().len();
+        assert!((3..20).contains(&asks), "asked again, a little later each time: {} asks", asks);
+    }
+
+    #[test]
+    fn get_ends_at_once_when_let_ai_cannot_answer_before_any_wait() {
+        let key = TestKey::generate();
+        let letai = stand_in::start("device-token", Some(key.public_point()), |_, _| (500, "{}".to_string()));
+        let run = run_get(&letai, &key, WIDGETS);
+        assert!(run.result.unwrap_err().starts_with("let.ai answered 500"));
+        assert_eq!(letai.seen.lock().unwrap().len(), 1);
+        assert!(run.opened.is_empty() && run.err.is_empty());
+    }
+
+    #[test]
+    fn asking_again_slows_down_to_the_longest_poll() {
+        let poll = Duration::from_millis(1500);
+        assert_eq!(retry_delay(poll, 1), Duration::from_millis(1500));
+        assert_eq!(retry_delay(poll, 2), Duration::from_millis(3000));
+        assert_eq!(retry_delay(poll, 3), Duration::from_millis(6000));
+        assert_eq!(retry_delay(poll, 4), Duration::from_millis(POLL_MAX_MS));
+        assert_eq!(retry_delay(poll, u32::MAX), Duration::from_millis(POLL_MAX_MS));
+        assert_eq!(retry_delay(Duration::from_millis(POLL_MIN_MS), 2), Duration::from_millis(2 * POLL_MIN_MS));
     }
 
     #[test]
