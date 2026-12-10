@@ -97,8 +97,26 @@ restart, and never leaves the Mac. What it proves is the laptop, not the
 person: any program running as the same user can ask the Secure Enclave to sign
 with it, as it could ask hx, but no one can copy it off the Mac. A Mac without a
 Secure Enclave (an Intel Mac without Apple's T2 chip) gets no key.
-`hx uninstall --purge` deletes the file, and with it the key. Findings against
-this surface are in scope.
+`hx uninstall --purge` deletes the file, and with it the key.
+
+On Linux the key is made inside the laptop's TPM 2.0 chip
+(`src/laptop_key_linux.rs`), which hx reaches through the kernel's resource
+manager, `/dev/tpmrm0`, speaking the few TPM 2.0 commands it needs itself
+rather than linking the TPM2 Software Stack. The chip makes the key under the
+storage key it derives from its owner hierarchy's seed, and hands back the
+private half only wrapped by that storage key; hx keeps the wrapped key in
+`~/.let/hx/laptop-key/tpm2` (mode 0600). No other chip can load it, nor this
+one once it is cleared, and hx refuses a key file whose attributes do not say
+the chip made the key and keeps it (`fixedTPM`, `fixedParent`,
+`sensitiveDataOrigin`). The key has no password and is exempt from the chip's
+dictionary-attack lockout, so it signs with no prompt. What it proves is the
+laptop, not the person: any program running as the same user, with access to
+`/dev/tpmrm0`, can have the chip sign with it, but no one can copy it off the
+laptop. `/dev/tpmrm0` is usually open to the `tss` group; a laptop without a
+TPM 2.0 chip, or a person outside that group, gets no key and a reason that
+names the fix. `hx uninstall --purge` deletes the file, and with it the key.
+
+Findings against this surface are in scope.
 
 ### Work Locally (`hx git setup`, `hx git-credential`)
 
