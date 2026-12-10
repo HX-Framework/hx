@@ -1295,8 +1295,11 @@ mod tests {
         assert!(first.min(second) < Duration::from_millis(200), "the read took {} ms and {} ms", first.as_millis(), second.as_millis());
     }
 
-    /// CI runners are machines whose answer is known: an unencrypted disk
-    /// that hx can read. On a laptop the answer is the laptop's own.
+    /// CI runners are machines whose disk is known not to be encrypted, so
+    /// hx must never read one as encrypted. A Mac or Windows runner reads as
+    /// exactly that. A Linux runner may not be readable: GitHub's Ubuntu
+    /// image can put `/` on a device-mapper snapshot with no uuid, which hx
+    /// reads as cannot tell. On a laptop the answer is the laptop's own.
     #[test]
     fn a_ci_runner_reads_as_not_encrypted() {
         if std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true") {
@@ -1304,7 +1307,11 @@ mod tests {
         }
         let (_, how) = read();
         let facts = read_laptop_facts();
-        assert_eq!(facts.disk_encrypted, Some(false), "{}", how);
+        if facts.os == "linux" {
+            assert_ne!(facts.disk_encrypted, Some(true), "{}", how);
+        } else {
+            assert_eq!(facts.disk_encrypted, Some(false), "{}", how);
+        }
         assert_eq!(facts.encryption, None);
     }
 

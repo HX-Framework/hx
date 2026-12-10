@@ -200,8 +200,10 @@ jobs:
 
   # The laptop checks read real LUKS disks on Linux: ext4 on LUKS2, LVM on
   # LUKS1, btrfs on LUKS and btrfs across LUKS and a plain device, a loop
-  # device whose file sits on the runner's plain disk, and plain dm-crypt.
-  # The key is made here and never leaves the runner.
+  # device whose file sits on a plain disk, and plain dm-crypt. The plain
+  # disk is a zram device the job adds, so these answers never depend on
+  # what the runner's own `/` sits on. The key is made here and never
+  # leaves the runner.
   laptop-checks:
     name: Laptop checks (ubuntu-latest)
     runs-on: ubuntu-latest
@@ -219,13 +221,20 @@ jobs:
           dir="$RUNNER_TEMP/laptop-disks"
           mkdir -p "$dir"
           head -c 64 /dev/urandom > "$dir/key"
-          image() { truncate -s "$2" "$dir/$1.img"; sudo losetup --find --show "$dir/$1.img"; }
+          image() { truncate -s "$2" "${3:-$dir}/$1.img"; sudo losetup --find --show "${3:-$dir}/$1.img"; }
           luks() {
             dev="$(image "$1" "$2")"
             sudo cryptsetup luksFormat --batch-mode --type "$3" --pbkdf pbkdf2 --pbkdf-force-iterations 1000 --key-file "$dir/key" "$dev"
             sudo cryptsetup open --key-file "$dir/key" "$dev" "$1"
           }
           mountat() { sudo mkdir -p "$2"; sudo mount ${3:-} "$1" "$2"; }
+          sudo modprobe zram
+          zram="zram$(sudo cat /sys/class/zram-control/hot_add)"
+          echo 512M | sudo tee "/sys/block/$zram/disksize" > /dev/null
+          sudo mkfs.ext4 -q "/dev/$zram"
+          plaindir=/mnt/hx-plain-disk
+          mountat "/dev/$zram" "$plaindir"
+          sudo chown "$(id -u):$(id -g)" "$plaindir"
           luks hx-luks2 64M luks2
           sudo mkfs.ext4 -q /dev/mapper/hx-luks2
           mountat /dev/mapper/hx-luks2 /mnt/hx-luks2
@@ -239,10 +248,10 @@ jobs:
           sudo mkfs.btrfs -q -f /dev/mapper/hx-btrfs
           mountat /dev/mapper/hx-btrfs /mnt/hx-btrfs
           luks hx-half 256M luks2
-          plain="$(image hx-plain 256M)"
+          plain="$(image hx-plain 256M "$plaindir")"
           sudo mkfs.btrfs -q -f -d single -m single /dev/mapper/hx-half "$plain"
           mountat /dev/mapper/hx-half /mnt/hx-half "-o device=$plain"
-          loop="$(image hx-loop 64M)"
+          loop="$(image hx-loop 64M "$plaindir")"
           sudo mkfs.ext4 -q "$loop"
           mountat "$loop" /mnt/hx-loop
           crypt="$(image hx-plain-crypt 64M)"
@@ -262,8 +271,8 @@ jobs:
       - name: The laptop checks read the disks
         run: cargo test --locked laptop_facts -- --include-ignored --nocapture
 
-      # The runner's own disk is not encrypted: the command says so, with
-      # exit 1.
+      # The runner's own disk is not encrypted, so the command ends with
+      # exit 1, whether it reads the disk as not encrypted or cannot tell.
       - name: hx doctor laptop-facts on the runner
         run: |
           set +e
