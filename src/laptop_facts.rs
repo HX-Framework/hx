@@ -48,7 +48,6 @@ pub struct LaptopFacts {
 const DISK_CHECK_LIMIT: Duration = Duration::from_secs(3);
 
 /// This laptop's facts, read now.
-#[allow(dead_code)] // `hx git setup` and `hx git-credential` call it.
 pub fn read_laptop_facts() -> LaptopFacts {
     read().0
 }
