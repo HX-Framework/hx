@@ -129,10 +129,31 @@ pub fn nonce() -> String {
     base64url(&random_bytes(16))
 }
 
+/// A call to let.ai that brought no answer hx can use: what to tell the
+/// person, in one line, and whether the same call a moment later may bring
+/// one, because let.ai could not be reached or answered 5xx.
+#[derive(Debug, PartialEq)]
+pub struct CallError {
+    pub message: String,
+    pub transient: bool,
+}
+
+impl CallError {
+    fn lasting(message: String) -> CallError {
+        CallError { message, transient: false }
+    }
+}
+
+impl From<CallError> for String {
+    fn from(e: CallError) -> String {
+        e.message
+    }
+}
+
 /// One call signed by the laptop's key over exactly the bytes it sends.
-fn signed_call(lane: &Lane, key: &dyn LaptopKey, label: &str, method: &str, path: &str, body: &[u8]) -> Result<Response, String> {
-    assert_secure_fetch_url(&lane.gateway, label).map_err(|e| e.message())?;
-    let signature = key.sign(body)?;
+fn signed_call(lane: &Lane, key: &dyn LaptopKey, label: &str, method: &str, path: &str, body: &[u8]) -> Result<Response, CallError> {
+    assert_secure_fetch_url(&lane.gateway, label).map_err(|e| CallError::lasting(e.message()))?;
+    let signature = key.sign(body).map_err(CallError::lasting)?;
     let mut headers: Vec<(&str, String)> = vec![("authorization", format!("Bearer {}", lane.token)), (SIGNATURE_HEADER, base64url(&signature))];
     let sent: Option<&[u8]> = if method == "GET" {
         None
@@ -140,7 +161,7 @@ fn signed_call(lane: &Lane, key: &dyn LaptopKey, label: &str, method: &str, path
         headers.push(("content-type", "application/json".to_string()));
         Some(body)
     };
-    request(label, method, &format!("{}{}", lane.gateway, path), &headers, sent, TIMEOUT_MS).map_err(|e| unreachable(&e))
+    request(label, method, &format!("{}{}", lane.gateway, path), &headers, sent, TIMEOUT_MS).map_err(|e| CallError { message: unreachable(&e), transient: true })
 }
 
 fn unreachable(e: &NetError) -> String {
@@ -175,11 +196,14 @@ pub fn one_line(text: &str) -> String {
     flat.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn answer_json(res: &Response) -> Result<Json, String> {
+/// The JSON of a 2xx answer. A 5xx is let.ai failing for a moment (a
+/// restart, the proxy in front of it), so the call may be made again; a 4xx
+/// is let.ai's answer.
+fn answer_json(res: &Response) -> Result<Json, CallError> {
     if !res.ok() {
-        return Err(refusal(res));
+        return Err(CallError { message: refusal(res), transient: (500..600).contains(&res.status) });
     }
-    Json::parse(&res.text()).map_err(|_| "let.ai's answer is not JSON.".to_string())
+    Json::parse(&res.text()).map_err(|_| CallError::lasting("let.ai's answer is not JSON.".to_string()))
 }
 
 fn laptop_value(facts_json: &str) -> Result<Json, String> {
@@ -278,10 +302,12 @@ pub fn password_body(key_id: &str, path: &str, time: &str, nonce: &str, facts_js
     .stringify())
 }
 
-pub fn ask_password(lane: &Lane, key: &dyn LaptopKey, key_id: &str, path: &str, facts_json: &str) -> Result<PasswordAnswer, String> {
-    let body = password_body(key_id, path, &iso_now(), &nonce(), facts_json)?;
+/// One ask for a password. An Err says whether the same ask a moment later
+/// may be answered (`CallError::transient`).
+pub fn ask_password(lane: &Lane, key: &dyn LaptopKey, key_id: &str, path: &str, facts_json: &str) -> Result<PasswordAnswer, CallError> {
+    let body = password_body(key_id, path, &iso_now(), &nonce(), facts_json).map_err(CallError::lasting)?;
     let res = signed_call(lane, key, "git password", "POST", "/git/password", body.as_bytes())?;
-    parse_password_answer(&answer_json(&res)?)
+    parse_password_answer(&answer_json(&res)?).map_err(CallError::lasting)
 }
 
 pub fn parse_password_answer(answer: &Json) -> Result<PasswordAnswer, String> {
@@ -426,7 +452,8 @@ pub mod stand_in {
 
     /// Start one. `point` is the test key's public point, for requests that
     /// carry no key of their own; `answer` gets each request and how many came
-    /// before it, and returns the status and the JSON body to send.
+    /// before it, and returns the status and the JSON body to send. Status 0
+    /// closes the connection with no answer, as a network that drops does.
     pub fn start<F>(token: &str, point: Option<Vec<u8>>, answer: F) -> LetAi
     where
         F: Fn(&Seen, usize) -> (u16, String) + Send + 'static,
@@ -455,6 +482,9 @@ pub mod stand_in {
                     answer(&request, before)
                 };
                 record.lock().unwrap().push(request);
+                if status == 0 {
+                    continue;
+                }
                 let head = format!("HTTP/1.1 {} Answer\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", status, reply.len());
                 let _ = stream.write_all(head.as_bytes());
                 let _ = stream.write_all(reply.as_bytes());
@@ -556,6 +586,37 @@ mod tests {
         // A parser's text is no sentence.
         assert_eq!(refusal(&answer(400, "{\"error\":\"[{\\\"code\\\":\\\"too_small\\\"}]\"}")), "let.ai answered 400.");
         assert_eq!(refusal(&answer(502, "<html>bad gateway</html>")), "let.ai answered 502.");
+    }
+
+    #[test]
+    fn a_5xx_is_worth_asking_again_and_a_4xx_is_let_ais_answer() {
+        // let.ai failing for a moment: in the words a refusal says, and worth asking again.
+        assert_eq!(answer_json(&answer(500, "{}")).unwrap_err(), CallError { message: "let.ai answered 500.".into(), transient: true });
+        assert_eq!(
+            answer_json(&answer(503, "{\"error\":\"let.ai could not read your account just now. Run hx git setup again.\"}")).unwrap_err(),
+            CallError { message: "let.ai could not read your account just now. Run hx git setup again.".into(), transient: true }
+        );
+        assert!(answer_json(&answer(502, "<html>bad gateway</html>")).unwrap_err().transient);
+        // A 4xx is let.ai's answer, and so is a 2xx hx cannot read.
+        assert!(!answer_json(&answer(401, "{\"error\":\"invalid or revoked token\"}")).unwrap_err().transient);
+        assert!(!answer_json(&answer(404, "{}")).unwrap_err().transient);
+        assert_eq!(answer_json(&answer(200, "<html>")).unwrap_err(), CallError { message: "let.ai's answer is not JSON.".into(), transient: false });
+    }
+
+    #[test]
+    fn an_ask_that_reaches_no_let_ai_is_worth_asking_again() {
+        let key = crate::laptop_key::test_key::TestKey::generate();
+        // A port nothing listens on.
+        let closed = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://127.0.0.1:{}", l.local_addr().unwrap().port())
+        };
+        let lane = Lane { gateway: closed, token: "t".into(), local: false };
+        let e = ask_password(&lane, &key, "k1", "partners/acme/widgets", "{\"os\":\"linux\"}").unwrap_err();
+        assert!(e.transient && e.message.starts_with("could not reach let.ai: "), "{:?}", e);
+        // A gateway hx will not call (plain http to another machine) fails the same way every time.
+        let lane = Lane { gateway: "http://git.example.com".into(), token: "t".into(), local: false };
+        assert!(!ask_password(&lane, &key, "k1", "partners/acme/widgets", "{\"os\":\"linux\"}").unwrap_err().transient);
     }
 
     #[test]
