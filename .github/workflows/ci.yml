@@ -97,6 +97,14 @@ jobs:
       - name: Build and test hx
         run: cargo test --release --locked
 
+      # The laptop's key for code lives in the TPM 2.0 chip
+      # (src/laptop_key_windows.rs). Its tests run every NCrypt call against
+      # Windows' software key service, and against the TPM when the machine
+      # has one. GitHub's Windows runners have none, so this prints what a
+      # laptop without one hears; a real laptop runs the same tests on its TPM.
+      - name: The TPM tests, with what they print
+        run: cargo test --release --locked laptop_key_windows -- --nocapture --test-threads=1
+
   # The Macs, as separate jobs for the same reason. hx's Mac build compiles a
   # Swift part, the laptop's key for code in the Secure Enclave
   # (src/laptop_key_macos.swift). GitHub's Apple silicon runner has a Secure

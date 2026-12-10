@@ -45,7 +45,9 @@ mod laptop_key_linux;
 // checked there with a software stand-in for the Secure Enclave.
 #[cfg(any(target_os = "macos", all(test, unix)))]
 mod laptop_key_macos;
-#[cfg(windows)]
+// The Windows file also builds for the tests on every platform: its
+// conversions are checked there, and its calls into Windows only on Windows.
+#[cfg(any(windows, test))]
 mod laptop_key_windows;
 mod ledger;
 mod logger;

@@ -99,6 +99,16 @@ with it, as it could ask hx, but no one can copy it off the Mac. A Mac without a
 Secure Enclave (an Intel Mac without Apple's T2 chip) gets no key.
 `hx uninstall --purge` deletes the file, and with it the key.
 
+On Windows the key is made inside the TPM 2.0 chip by Windows' Microsoft
+Platform Crypto Provider (`src/laptop_key_windows.rs`): a persisted
+`ECDSA_P256` key named `hx key for code`, in the user's own key store. Windows
+keeps it in the user's profile, encrypted by the TPM, so a copy of the file
+opens nothing on another machine. Its export policy forbids export, it has no
+PIN and no UI policy, and every call to it is silent, so it signs with no
+prompt or fails with a reason. A laptop with no TPM 2.0 chip gets no key. What
+the key proves is the laptop, not the person at it: any program that runs as
+that Windows user can ask it to sign.
+
 On Linux the key is made inside the laptop's TPM 2.0 chip
 (`src/laptop_key_linux.rs`), which hx reaches through the kernel's resource
 manager, `/dev/tpmrm0`, speaking the few TPM 2.0 commands it needs itself
