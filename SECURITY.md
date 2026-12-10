@@ -128,6 +128,26 @@ names the fix. `hx uninstall --purge` deletes the file, and with it the key.
 
 Findings against this surface are in scope.
 
+### The laptop checks
+
+`hx` sends a few facts about the laptop with its key for code and with each
+request for a git password (`src/laptop_facts.rs`): the computer's name, the
+operating system with its version and build, on Windows its edition, on Linux
+the distribution and its release, and whether the system disk is encrypted. The server decides from them
+whether the laptop may hold a customer's code. `hx doctor laptop-facts --json`
+prints exactly what is sent; without `--json` it also says how the disk was
+read.
+
+Every read is local and needs no administrator rights: on a Mac, FileVault from
+`fdesetup status`; on Windows, BitLocker on the system drive from the BitLocker
+library's `FveGetStatusW`, or from the shell's `System.Volume.BitLockerProtection`
+when the library cannot answer; on Linux, whether `/` and the home folder sit on
+LUKS all the way down to their disks, from `/proc/self/mountinfo` and `/sys`.
+When `hx` cannot tell, it sends `"diskEncrypted": null` and never guesses. A
+program already running on the laptop as the same user could change these
+answers: the checks stop a laptop set up carelessly, not one already taken
+over. Findings against this surface are in scope.
+
 ### Work Locally (`hx git setup`, `hx git-credential`)
 
 The key that signs requests for git passwords is a P-256 key made inside the
