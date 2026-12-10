@@ -3,10 +3,16 @@
 // so a build needs only Rust; CI rebuilds it from ui/src and fails when the
 // committed copy differs. Without ui/dist the table is empty and `hx ui` falls
 // back to serving the source checkout's ui/dist from disk.
+//
+// On a Mac it also compiles src/laptop_key_macos.swift, the laptop's key for
+// code in the Secure Enclave, which only CryptoKit can make and keep for a
+// program without entitlements. swiftc comes with Xcode's Command Line Tools,
+// which Rust's linker needs on a Mac anyway.
 
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
     let entries = match fs::read_dir(dir) {
@@ -45,4 +51,106 @@ fn main() {
     src.push_str("];\n");
     let out = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR")).join("ui_assets.rs");
     fs::write(out, src).expect("write ui_assets.rs");
+    build_laptop_key_macos(&manifest);
+}
+
+/// Compiles the Swift part of the laptop's key for a Mac into a static
+/// library and links it, with the Swift runtime and frameworks of the system.
+fn build_laptop_key_macos(manifest: &Path) {
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
+        return;
+    }
+    let source = manifest.join("src").join("laptop_key_macos.swift");
+    println!("cargo:rerun-if-changed={}", source.display());
+    for var in ["MACOSX_DEPLOYMENT_TARGET", "DEVELOPER_DIR", "SDKROOT"] {
+        println!("cargo:rerun-if-env-changed={}", var);
+    }
+    if !env::var("HOST").unwrap_or_default().contains("apple-darwin") {
+        // `cargo check --target aarch64-apple-darwin` on another system: the
+        // Swift part needs Apple's SDK, so such a build checks but cannot link.
+        println!("cargo:warning=src/laptop_key_macos.swift compiles only on a Mac: this build cannot link");
+        return;
+    }
+    let arch = match env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
+        Ok("aarch64") => "arm64",
+        Ok("x86_64") => "x86_64",
+        other => panic!("hx builds for macOS on arm64 and x86_64, not {:?}", other),
+    };
+    // release.yml builds for macOS 11.0; CryptoKit's Secure Enclave keys need 10.15.
+    let deployment = env::var("MACOSX_DEPLOYMENT_TARGET").ok().filter(|v| !v.trim().is_empty()).unwrap_or_else(|| "11.0".to_string());
+    let target = format!("{}-apple-macosx{}", arch, deployment.trim());
+    let sdk = xcrun(&["--sdk", "macosx", "--show-sdk-path"]);
+    let swiftc = xcrun(&["--sdk", "macosx", "--find", "swiftc"]);
+    let out = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
+    let lib = out.join("libhx_laptop_key_macos.a");
+    let status = Command::new(&swiftc)
+        .args(["-emit-library", "-static", "-parse-as-library", "-swift-version", "5", "-O", "-whole-module-optimization"])
+        .args(["-module-name", "HxLaptopKey", "-target", &target, "-sdk", &sdk])
+        .arg("-o")
+        .arg(&lib)
+        .arg(&source)
+        .status()
+        .unwrap_or_else(|e| panic!("cannot run {}: {}", swiftc, e));
+    if !status.success() {
+        panic!("swiftc could not compile {} for {}", source.display(), target);
+    }
+    println!("cargo:rustc-link-search=native={}", out.display());
+    println!("cargo:rustc-link-lib=static=hx_laptop_key_macos");
+    // The Swift runtime, as swiftc itself links it: the toolchain's
+    // compatibility archives, and the system's Swift libraries through the
+    // SDK's stubs, which load from /usr/lib/swift on the Mac that runs hx.
+    for dir in swift_runtime_dirs(&swiftc, &target, &sdk) {
+        println!("cargo:rustc-link-search=native={}", dir);
+    }
+    for framework in ["CryptoKit", "Security", "Foundation"] {
+        println!("cargo:rustc-link-lib=framework={}", framework);
+    }
+}
+
+fn xcrun(args: &[&str]) -> String {
+    let output = Command::new("xcrun")
+        .args(args)
+        .output()
+        .unwrap_or_else(|e| panic!("cannot run xcrun ({}): hx's Mac build needs Xcode's Command Line Tools: xcode-select --install", e));
+    if !output.status.success() {
+        panic!(
+            "xcrun {} failed: {}hx's Mac build needs Xcode's Command Line Tools: xcode-select --install",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+/// `runtimeLibraryPaths` from `swiftc -print-target-info`, the directories
+/// swiftc links the Swift runtime from; when that cannot be read, the
+/// toolchain's and the SDK's, in the order swiftc uses.
+fn swift_runtime_dirs(swiftc: &str, target: &str, sdk: &str) -> Vec<String> {
+    let info = Command::new(swiftc)
+        .args(["-print-target-info", "-target", target, "-sdk", sdk])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    let listed = json_string_array(&info, "runtimeLibraryPaths");
+    if !listed.is_empty() {
+        return listed;
+    }
+    let toolchain = Path::new(swiftc).parent().and_then(|bin| bin.parent()).map(|usr| usr.join("lib").join("swift").join("macosx"));
+    toolchain.into_iter().map(|p| p.to_string_lossy().into_owned()).chain([format!("{}/usr/lib/swift", sdk)]).collect()
+}
+
+/// The strings of the array under `key` in `-print-target-info`'s JSON.
+fn json_string_array(json: &str, key: &str) -> Vec<String> {
+    let quoted = format!("\"{}\"", key);
+    let rest = match json.find(&quoted) {
+        Some(at) => &json[at + quoted.len()..],
+        None => return Vec::new(),
+    };
+    let (open, close) = match (rest.find('['), rest.find(']')) {
+        (Some(o), Some(c)) if o < c => (o, c),
+        _ => return Vec::new(),
+    };
+    rest[open + 1..close].split('"').skip(1).step_by(2).map(|s| s.replace("\\/", "/")).filter(|s| !s.is_empty()).collect()
 }

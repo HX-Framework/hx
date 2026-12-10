@@ -432,11 +432,15 @@ pub fn cmd_sync_detail(name: &str, json: bool) -> Result<i32, String> {
 
 /// `hx doctor sync [--json]`.
 pub fn cmd_doctor(name: &str, args: &[String]) -> Result<i32, String> {
-    if args.get(2).map(|s| s.as_str()) != Some("sync") {
-        say(&format!("usage: {} doctor sync [--json]   (same as `{} status --detailed`)", name, name));
-        return Ok(64);
+    match args.get(2).map(|s| s.as_str()) {
+        Some("sync") => cmd_sync_detail(name, has_flag(args, "json")),
+        Some("laptop-key") => crate::laptop_key::cmd_doctor_laptop_key(),
+        _ => {
+            say(&format!("usage: {} doctor sync [--json]   (same as `{} status --detailed`)", name, name));
+            say(&format!("       {} doctor laptop-key      (make or open the laptop's key for code, sign and check)", name));
+            Ok(64)
+        }
     }
-    cmd_sync_detail(name, has_flag(args, "json"))
 }
 
 fn run_tick(cfg: HxConfig, only: Option<String>, log: Logger, name: &str) -> Result<TickResult, String> {

@@ -80,3 +80,80 @@ jobs:
 
       - name: Build and test hx
         run: cargo test --release --locked
+
+  # The Macs, as separate jobs for the same reason. hx's Mac build compiles a
+  # Swift part, the laptop's key for code in the Secure Enclave
+  # (src/laptop_key_macos.swift). GitHub's Apple silicon runner has a Secure
+  # Enclave, so there the tests and `hx doctor laptop-key` make a real key and
+  # check its signatures; its Intel runner has none, so there the test that
+  # needs one says it skipped, and `hx doctor laptop-key` says why.
+  macos:
+    name: Test (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-latest, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+
+      # The committed ui/dist is embedded: no web UI build here.
+      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+
+      - name: Build and test hx
+        run: cargo test --release --locked
+
+      - name: The Secure Enclave tests, with what they print
+        run: cargo test --release --locked secure_enclave -- --nocapture
+
+      # hx runs on macOS 11 and later, so the Swift part may load only Swift
+      # libraries macOS 11 has, from /usr/lib/swift and never through @rpath.
+      - name: The Mac build loads on macOS 11
+        run: |
+          cargo build --release --locked
+          otool -L target/release/hx
+          if otool -L target/release/hx | grep -E '@rpath|libswift_Concurrency|libswift_StringProcessing|libswift_RegexParser|libswiftObservation|libswiftSynchronization'; then
+            echo "::error::hx loads a Swift library that macOS 11 does not have"
+            exit 1
+          fi
+          minos="$(otool -l target/release/hx | awk '/LC_BUILD_VERSION/ { f = 1 } f && $1 == "minos" { print $2; exit }')"
+          echo "minimum macOS: $minos"
+          if [ "$minos" != "11.0" ]; then
+            echo "::error::hx needs macOS $minos, not 11.0"
+            exit 1
+          fi
+
+      # With a Secure Enclave: the key is made and signs; a second run opens
+      # the same key, and so does another build of hx, with its own code
+      # signature, as a new version of hx would. Without one: exit 1 and the
+      # reason.
+      - name: hx doctor laptop-key
+        run: |
+          set +e
+          first="$(target/release/hx doctor laptop-key 2>&1)"
+          code=$?
+          set -e
+          echo "$first"
+          if printf '%s\n' "$first" | grep -q "no Secure Enclave"; then
+            if [ "$code" != 1 ]; then
+              echo "::error::a Mac with no Secure Enclave should exit 1, not $code"
+              exit 1
+            fi
+            exit 0
+          fi
+          if [ "$code" != 0 ] || ! printf '%s\n' "$first" | grep -q "made just now"; then
+            echo "::error::hx doctor laptop-key did not make a key (exit $code)"
+            exit 1
+          fi
+          cargo build --locked
+          for hx in target/release/hx target/debug/hx; do
+            again="$("$hx" doctor laptop-key 2>&1)"
+            echo "$again"
+            if ! printf '%s\n' "$again" | grep -q "made earlier" || [ "$(printf '%s\n' "$first" | grep 'Public key:')" != "$(printf '%s\n' "$again" | grep 'Public key:')" ]; then
+              echo "::error::$hx did not open the key the first run made"
+              exit 1
+            fi
+          done
