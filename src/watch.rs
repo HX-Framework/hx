@@ -22,7 +22,8 @@ use crate::ccd::{get_ccd_recents_by_cli_id, save_ccd_index_if_changed, CcdSessio
 use crate::ccd_prefs::SidebarWatch;
 use crate::children::{
     build_child_parent_index, child_needs_pass, contested_child_lanes, discover_child_backfill, elect_child_uploaders, ingest_child_one, latch_child_lane_pause,
-    merge_child_backfill, plan_child_lane_resets, plan_workflow_sync, reconcile_child_parent, sync_workflow_run, workflow_lane_after_failure, WorkflowLane, WorkflowPlan,
+    merge_child_backfill, plan_child_lane_resets, plan_workflow_sync, reconcile_child_parent, sync_workflow_run, workflow_lane_after_failure, ChildParentIdentity,
+    WorkflowLane, WorkflowPlan,
 };
 use crate::codex_sections::CodexSidebarWatch;
 use crate::codex_titles::{read_codex_title, CodexTitle};
@@ -47,7 +48,7 @@ use crate::sources::{
     derive_fallback_title, discover_claude_children, discover_claude_files, discover_codex_files, read_head, seeded_cwd, DiscoveredChildFile, DiscoveredFile,
     DiscoveredWorkflowRun, HeadMeta, RECENT_WINDOW_MS,
 };
-use crate::state::{dest_key, fs_min_offset, fs_offset_for, DestinationReport, Store};
+use crate::state::{dest_key, fs_min_offset, fs_offset_for, is_held_by_other_account, session_key, DestinationReport, Store};
 use crate::title_sync::run_title_sync_sweep;
 
 pub const FAST_POLL_MS: f64 = 1_500.0;
@@ -181,6 +182,12 @@ impl Ctx {
     pub fn log(&self, msg: &str) {
         self.last_log_ms.store(now_ms() as u64, Ordering::Relaxed);
         self.log.log(msg);
+    }
+
+    /// The account this lane's device is connected as: the account the marks
+    /// of sessions another account holds are kept for.
+    pub fn user_id(&self) -> Option<&str> {
+        self.cfg.user_id.as_deref()
     }
 
     fn beat(&self) {
@@ -354,6 +361,29 @@ pub fn log_stuck(ctx: &Ctx, path: &str, key: &str, message: &str, now: f64) {
         m.insert(path.to_string(), (key.to_string(), now));
     }
     ctx.log(&format!("  [stuck] {}: {}", path, message));
+}
+
+/// The gateway said another account of this device holds this file's session
+/// (a 409 `session_held_by_other_account`): mark the session for the account
+/// the device is connected as, so no pass asks for it again, and drop the
+/// file's retry backoff, which the mark replaces.
+fn keep_with_other_account(ctx: &Ctx, path: &str) -> Result<(), String> {
+    let entry = match ctx.store.file(path) {
+        Some(e) => e,
+        None => return Ok(()),
+    };
+    let family = entry.get_string("family").unwrap_or_default();
+    let sid = entry.get_string("sessionId").unwrap_or_default();
+    let added = ctx.store.record_other_account(ctx.user_id(), &[session_key(&family, &sid)])?;
+    ctx.store.clear_file_failure(path)?;
+    if added > 0 {
+        ctx.log(&format!(
+            "  [hx] {}… stays with another account this device was connected as; not asked for again (`{} retry --all` asks again)",
+            short_id(&sid),
+            crate::bin_name()
+        ));
+    }
+    Ok(())
 }
 
 fn describe_skip(reason: &str) -> &'static str {
@@ -882,6 +912,20 @@ pub struct TickResult {
     pub snapshot: SyncSnapshot,
 }
 
+/// Does another account of this device hold the session this child lane
+/// belongs to? The lane's own entry names the session; a lane met for the
+/// first time has none yet, and its parent's identity names it.
+fn lane_held_by_other_account(c: &DiscoveredChildFile, state: &Json, index: &HashMap<String, ChildParentIdentity>, user_id: Option<&str>) -> bool {
+    let (family, sid) = match state.get("files").and_then(|m| m.get(&c.path)) {
+        Some(fs) => (fs.get_string("family").unwrap_or_default(), fs.get_string("sessionId").unwrap_or_default()),
+        None => match index.get(&c.parent_session_id) {
+            Some(p) => (p.family.clone(), p.session_id.clone()),
+            None => return false,
+        },
+    };
+    is_held_by_other_account(state, user_id, &family, &sid)
+}
+
 /// The pass's files with the ones that failed and whose retry time has come
 /// first, in their own order; every other file keeps its place behind them.
 fn retries_first(files: Vec<DiscoveredFile>, state: &Json, now: f64) -> Vec<DiscoveredFile> {
@@ -900,6 +944,16 @@ fn retry_due(fs: &Json, now: f64) -> bool {
 }
 
 pub fn tick_once(ctx: &Ctx, opts: &WatchOptions, on_progress: &(dyn Fn(SyncSnapshot) + Sync)) -> Result<TickResult, String> {
+    // Marks kept while the device was connected as another account say
+    // nothing about the account it is connected as now.
+    let dropped = ctx.store.settle_other_account(ctx.user_id())?;
+    if dropped > 0 {
+        ctx.log(&format!(
+            "[hx] this device is connected as another account now: {} session{} set apart for the previous one will be asked for again",
+            dropped,
+            if dropped == 1 { "" } else { "s" }
+        ));
+    }
     let settings = read_settings();
     let roots = resolve_data_roots(&settings);
     let legacy_sweep = tuning_value(&settings, "sweep").and_then(|v| v.as_string()).as_deref() == Some("legacy") || std::env::var("HX_SWEEP").ok().as_deref() == Some("legacy");
@@ -988,7 +1042,7 @@ pub fn tick_once(ctx: &Ctx, opts: &WatchOptions, on_progress: &(dyn Fn(SyncSnaps
     }
     let files: Vec<DiscoveredFile> = {
         let elected = ctx.store.read(|state| elect_uploaders(files, state, Some(&log_fn)));
-        ctx.store.read(|state| filter_watched(elected, state, &settings))
+        ctx.store.read(|state| filter_watched(elected, state, &settings, ctx.user_id()))
     };
     on_progress(ctx.store.read(|state| snapshot_from(&files, state)));
 
@@ -1099,6 +1153,10 @@ pub fn tick_once(ctx: &Ctx, opts: &WatchOptions, on_progress: &(dyn Fn(SyncSnaps
                         ctx.store.clear_file_failure(&f.path)?;
                     }
                 }
+            }
+            Err(IngestError::Http(h)) if h.held_by_other_account() => {
+                // Not a failure: the session stays with the account that holds it.
+                keep_with_other_account(ctx, &f.path)?;
             }
             Err(err) => {
                 failed.fetch_add(1, Ordering::SeqCst);
@@ -1293,10 +1351,12 @@ pub fn tick_once(ctx: &Ctx, opts: &WatchOptions, on_progress: &(dyn Fn(SyncSnaps
                     ctx.store.upsert_file_state(reconciled)?;
                 }
             }
+            // A lane of a session another account holds is never asked for.
+            let lane_held = |c: &DiscoveredChildFile, state: &Json| -> bool { lane_held_by_other_account(c, state, &index, ctx.user_id()) };
             let pooled_children: Vec<DiscoveredChildFile> = if legacy_sweep {
-                elected.clone()
+                ctx.store.read(|state| elected.iter().filter(|c| !lane_held(*c, state)).cloned().collect())
             } else {
-                ctx.store.read(|state| elected.iter().filter(|c| child_needs_pass(c, state.get("files").and_then(|m| m.get(&c.path)))).cloned().collect())
+                ctx.store.read(|state| elected.iter().filter(|c| child_needs_pass(c, state.get("files").and_then(|m| m.get(&c.path))) && !lane_held(*c, state)).cloned().collect())
             };
             if !pooled_children.is_empty() {
                 children_quiet = false;
@@ -1343,6 +1403,10 @@ pub fn tick_once(ctx: &Ctx, opts: &WatchOptions, on_progress: &(dyn Fn(SyncSnaps
                                 ctx.store.clear_file_failure(&c.path)?;
                             }
                         }
+                    }
+                    Err(err) if err.http().map(|h| h.held_by_other_account()).unwrap_or(false) => {
+                        // Not a failure: the lane's session stays with the account that holds it.
+                        keep_with_other_account(ctx, &c.path)?;
                     }
                     Err(err) => {
                         failed.fetch_add(1, Ordering::SeqCst);
@@ -1453,6 +1517,34 @@ pub fn tick_once(ctx: &Ctx, opts: &WatchOptions, on_progress: &(dyn Fn(SyncSnaps
 
 // ── The canonical audit ─────────────────────────────────────────────────────
 
+/// What a verify answer says of the sessions another account holds: the keys
+/// it answered `other_account` for, to mark, and the marked keys it gave any
+/// other answer for, to unmark. The gateway checks for another account before
+/// anything else, so any other answer means the session is this account's to
+/// send. A session the answer leaves out keeps its mark, or its lack of one.
+fn other_account_verdicts(batch: &[(String, Json)], results: &[Json], state: &Json, user_id: Option<&str>) -> (Vec<String>, Vec<String>) {
+    let mut held: Vec<String> = Vec::new();
+    let mut released: Vec<String> = Vec::new();
+    for (_, fs) in batch {
+        let family = fs.get_string("family").unwrap_or_default();
+        let sid = fs.get_string("sessionId").unwrap_or_default();
+        let status = results
+            .iter()
+            .find(|r| r.get_string("family").as_deref() == Some(family.as_str()) && r.get_string("sessionId").as_deref() == Some(sid.as_str()))
+            .and_then(|r| r.get_string("status"));
+        match status.as_deref() {
+            None => {}
+            Some("other_account") => held.push(session_key(&family, &sid)),
+            Some(_) => {
+                if is_held_by_other_account(state, user_id, &family, &sid) {
+                    released.push(session_key(&family, &sid));
+                }
+            }
+        }
+    }
+    (held, released)
+}
+
 fn audit_canonicals(ctx: &Ctx, opts: &WatchOptions) -> Result<(), NetError> {
     if *ctx.self_heal.lock().unwrap_or_else(|e| e.into_inner()) == Some(false) {
         return Ok(());
@@ -1509,6 +1601,20 @@ fn audit_canonicals(ctx: &Ctx, opts: &WatchOptions) -> Result<(), NetError> {
             }
         };
         *ctx.self_heal.lock().unwrap_or_else(|x| x.into_inner()) = Some(true);
+        let (held, released) = ctx.store.read(|state| other_account_verdicts(batch, &results, state, ctx.user_id()));
+        let marked = ctx.store.record_other_account(ctx.user_id(), &held).map_err(NetError::Other)?;
+        if marked > 0 {
+            ctx.log(&format!(
+                "[hx] canonical audit: {} session{} stay{} with another account this device was connected as; not sent again",
+                marked,
+                if marked == 1 { "" } else { "s" },
+                if marked == 1 { "s" } else { "" }
+            ));
+        }
+        let freed = ctx.store.forget_other_account(ctx.user_id(), &released).map_err(NetError::Other)?;
+        if freed > 0 {
+            ctx.log(&format!("[hx] canonical audit: {} session{} set apart for another account can be sent again", freed, if freed == 1 { "" } else { "s" }));
+        }
         for (path, fs) in batch {
             let family = fs.get_string("family").unwrap_or_default();
             let sid = fs.get_string("sessionId").unwrap_or_default();
@@ -1519,6 +1625,8 @@ fn audit_canonicals(ctx: &Ctx, opts: &WatchOptions) -> Result<(), NetError> {
                 ctx.log(&format!("[hx] {}… was permanently deleted on the server — uploads stopped (local file kept)", short_id(&sid)));
                 continue;
             }
+            // `other_account`, marked above, is never `divergent`: this
+            // account must not send the session again from byte zero.
             if status.as_deref() != Some("divergent") {
                 continue;
             }
@@ -2037,5 +2145,98 @@ mod retry_order_tests {
         let state = Json::parse(r#"{"files":{"/a.jsonl":{"sessionId":"a"},"/b.jsonl":{"sessionId":"b","consecutiveFailures":3,"nextAttemptAtMs":7000}}}"#).unwrap();
         let order: Vec<String> = retries_first(vec![file("/a.jsonl"), file("/b.jsonl")], &state, 6999.0).into_iter().map(|f| f.path).collect();
         assert_eq!(order, vec!["/a.jsonl", "/b.jsonl"]);
+    }
+}
+
+#[cfg(test)]
+mod other_account_tests {
+    use super::*;
+
+    fn entry(family: &str, sid: &str) -> (String, Json) {
+        let path = format!("/{}.jsonl", sid);
+        let fs = obj(vec![("path", Json::str(&path)), ("family", Json::str(family)), ("sessionId", Json::str(sid))]);
+        (path, fs)
+    }
+
+    fn answer(family: &str, sid: &str, status: &str) -> Json {
+        obj(vec![("family", Json::str(family)), ("sessionId", Json::str(sid)), ("status", Json::str(status))])
+    }
+
+    /// The state of a device the gateway told, as the account `u-1`, that
+    /// another account holds these sessions.
+    fn marked(keys: &[&str]) -> Json {
+        let sessions: Vec<(&str, Json)> = keys.iter().map(|k| (*k, Json::num(1.0))).collect();
+        obj(vec![("files", Json::obj()), ("otherAccount", obj(vec![("userId", Json::str("u-1")), ("sessions", obj(sessions))]))])
+    }
+
+    #[test]
+    fn a_refusal_for_another_account_is_neither_a_held_store_nor_an_outage() {
+        let refusal = || NetError::Http(HxHttpError::new(409, "append-url failed: 409 {\"error\":\"session_held_by_other_account\"}".to_string(), None));
+        for fortress in [false, true] {
+            match net_to_ingest(refusal(), fortress) {
+                IngestError::Http(h) => {
+                    assert!(h.held_by_other_account());
+                    assert!(!h.server_unavailable() && !h.vault_offline() && !h.session_deleted());
+                }
+                other => panic!("expected the gateway's refusal, got {}", other.message()),
+            }
+        }
+    }
+
+    #[test]
+    fn verify_marks_what_another_account_holds_and_frees_what_it_no_longer_does() {
+        let state = marked(&["claude-cli:kept", "claude-cli:freed", "claude-cli:gone", "claude-cli:quiet"]);
+        let batch = vec![
+            entry("claude-cli", "new"),
+            entry("claude-cli", "kept"),
+            entry("claude-cli", "freed"),
+            entry("claude-cli", "gone"),
+            entry("claude-cli", "quiet"),
+            entry("claude-cli", "mine"),
+        ];
+        let results = vec![
+            answer("claude-cli", "new", "other_account"),
+            answer("claude-cli", "kept", "other_account"),
+            answer("claude-cli", "freed", "divergent"),
+            answer("claude-cli", "gone", "deleted"),
+            answer("claude-cli", "mine", "ok"),
+        ];
+        let (held, released) = other_account_verdicts(&batch, &results, &state, Some("u-1"));
+        assert_eq!(held, vec!["claude-cli:new", "claude-cli:kept"]);
+        assert_eq!(released, vec!["claude-cli:freed", "claude-cli:gone"], "a session the answer leaves out keeps its mark");
+        let (held, released) = other_account_verdicts(&batch, &results, &state, Some("u-2"));
+        assert_eq!(held, vec!["claude-cli:new", "claude-cli:kept"]);
+        assert!(released.is_empty(), "the marks were kept for another account");
+    }
+
+    fn lane(path: &str, parent: &str) -> DiscoveredChildFile {
+        DiscoveredChildFile {
+            path: path.to_string(),
+            size: 10,
+            mtime_ms: 0.0,
+            parent_session_id: parent.to_string(),
+            agent_id: "a1".to_string(),
+            run_id: None,
+            meta_path: None,
+            root_dir: "/r".to_string(),
+        }
+    }
+
+    #[test]
+    fn a_lane_of_a_session_another_account_holds_is_not_asked_for() {
+        let mut state = marked(&["claude-desktop:s1"]);
+        if let Some(files) = state.as_obj_mut().and_then(|o| o.get_mut("files")) {
+            files.set("/s1/subagents/agent-a1.jsonl", obj(vec![("family", Json::str("claude-desktop")), ("sessionId", Json::str("s1"))]));
+        }
+        let mut index: HashMap<String, ChildParentIdentity> = HashMap::new();
+        index.insert("dir-2".to_string(), ChildParentIdentity { family: "claude-desktop".to_string(), session_id: "s1".to_string() });
+        index.insert("dir-3".to_string(), ChildParentIdentity { family: "claude-desktop".to_string(), session_id: "s3".to_string() });
+        // A lane seen before names its session in its own entry.
+        assert!(lane_held_by_other_account(&lane("/s1/subagents/agent-a1.jsonl", "s1"), &state, &index, Some("u-1")));
+        // A lane met for the first time is named by its parent.
+        assert!(lane_held_by_other_account(&lane("/dir-2/subagents/agent-a2.jsonl", "dir-2"), &state, &index, Some("u-1")));
+        assert!(!lane_held_by_other_account(&lane("/dir-3/subagents/agent-a3.jsonl", "dir-3"), &state, &index, Some("u-1")));
+        assert!(!lane_held_by_other_account(&lane("/dir-4/subagents/agent-a4.jsonl", "dir-4"), &state, &index, Some("u-1")), "no parent known");
+        assert!(!lane_held_by_other_account(&lane("/s1/subagents/agent-a1.jsonl", "s1"), &state, &index, Some("u-2")));
     }
 }

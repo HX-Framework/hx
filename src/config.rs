@@ -17,6 +17,8 @@ pub struct HxConfig {
     /// Cached by `hx status` from the gateway's /whoami.
     pub email: Option<String>,
     pub device_name: Option<String>,
+    /// The account this device is connected as, saved by `hx connect`.
+    pub user_id: Option<String>,
     /// The upload lane this config belongs to: "main" (config.json) or
     /// "local" (config.local.json, the `--local` tee) — never persisted.
     pub scope: &'static str,
@@ -37,6 +39,7 @@ fn parse(v: &Json, scope: &'static str) -> HxConfig {
         evidence_upload: v.get("evidenceUpload").and_then(|b| b.as_bool()),
         email: v.get_string("email").filter(|e| !e.is_empty()),
         device_name: v.get_string("deviceName").filter(|d| !d.is_empty()),
+        user_id: v.get_string("userId").filter(|u| !u.is_empty()),
         scope,
     }
 }

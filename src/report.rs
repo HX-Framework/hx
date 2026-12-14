@@ -14,7 +14,7 @@ use crate::orgnames::read_org_names;
 use crate::roots::{is_under_roots, resolve_data_roots, DataRoot, ResolvedRoots};
 use crate::settings::{read_settings, should_skip_file, FileSyncIdentity, HxSettings};
 use crate::sources::{discover_claude_files, discover_codex_files, DiscoveredFile, RECENT_WINDOW_MS};
-use crate::state::{fs_min_offset, fs_offsets, Store};
+use crate::state::{fs_min_offset, fs_offsets, is_held_by_other_account, other_account_sessions, session_key, Store};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SyncSnapshot {
@@ -45,12 +45,16 @@ pub fn should_skip_entry(settings: &HxSettings, fs: &Json) -> bool {
     should_skip_file(settings, &id)
 }
 
-/// `filterWatched`: drop files the settings keep local and tombstoned sessions.
-pub fn filter_watched(files: Vec<DiscoveredFile>, state: &Json, settings: &HxSettings) -> Vec<DiscoveredFile> {
-    // With no tombstone and settings that keep nothing local, every file stays.
+/// `filterWatched`: drop files the settings keep local, tombstoned sessions,
+/// and sessions another account of this device holds (marked for the account
+/// `user_id`, the one the device is connected as).
+pub fn filter_watched(files: Vec<DiscoveredFile>, state: &Json, settings: &HxSettings, user_id: Option<&str>) -> Vec<DiscoveredFile> {
+    // With no tombstone, no session held elsewhere and settings that keep
+    // nothing local, every file stays.
     let has_deleted = state.get("deletedSessions").and_then(|m| m.as_obj()).map(|m| !m.is_empty()).unwrap_or(false);
+    let held = other_account_sessions(state, user_id);
     let settings_can_skip = !settings.personal_sync || !settings.excluded_folders.is_empty() || !settings.exclude_rules.is_empty();
-    if !has_deleted && !settings_can_skip {
+    if !has_deleted && held.is_none() && !settings_can_skip {
         return files;
     }
     files
@@ -63,6 +67,9 @@ pub fn filter_watched(files: Vec<DiscoveredFile>, state: &Json, settings: &HxSet
             let family = fs.get_string("family").unwrap_or_default();
             let sid = fs.get_string("sessionId").unwrap_or_default();
             if Store::is_deleted_session(state, &family, &sid) {
+                return false;
+            }
+            if held.map(|m| m.contains(&session_key(&family, &sid))).unwrap_or(false) {
                 return false;
             }
             !should_skip_entry(settings, fs)
@@ -124,8 +131,9 @@ pub fn snapshot_from(files: &[DiscoveredFile], state: &Json) -> SyncSnapshot {
     SyncSnapshot { total: files.len() as u64, done, total_bytes }
 }
 
-/// `computeSyncSnapshot`: a one-shot catch-up snapshot over the windowed discovery.
-pub fn compute_sync_snapshot(store: &Store, only: Option<&str>, roots_override: Option<&ResolvedRoots>) -> SyncSnapshot {
+/// `computeSyncSnapshot`: a one-shot catch-up snapshot over the windowed
+/// discovery, for the device connected as `user_id`.
+pub fn compute_sync_snapshot(store: &Store, only: Option<&str>, roots_override: Option<&ResolvedRoots>, user_id: Option<&str>) -> SyncSnapshot {
     let settings = read_settings();
     let resolved;
     let roots = match roots_override {
@@ -141,7 +149,7 @@ pub fn compute_sync_snapshot(store: &Store, only: Option<&str>, roots_override: 
     if let Some(only) = only {
         files.retain(|f| f.path == only);
     }
-    store.read(|state| snapshot_from(&filter_watched(elect_uploaders(files, state, None), state, &settings), state))
+    store.read(|state| snapshot_from(&filter_watched(elect_uploaders(files, state, None), state, &settings, user_id), state))
 }
 
 /// `collectSkipped`: the still-on-disk sessions waiting on an unavailable store.
@@ -172,8 +180,9 @@ pub fn collect_skipped(files: &[DiscoveredFile], state: &Json) -> Vec<SyncSkippe
 
 /// `collectBehind`: never-finished uploads whose file left discovery, split
 /// into behind (under a watched root) and unwatched (distinct sessions under
-/// no current root).
-pub fn collect_behind(state: &Json, discovered: &HashSet<String>, live_sessions: &HashSet<String>, roots: &[DataRoot]) -> (Vec<SyncBehindEntry>, usize) {
+/// no current root). A session another account holds is neither: this
+/// account does not send it.
+pub fn collect_behind(state: &Json, discovered: &HashSet<String>, live_sessions: &HashSet<String>, roots: &[DataRoot], user_id: Option<&str>) -> (Vec<SyncBehindEntry>, usize) {
     let mut behind: Vec<SyncBehindEntry> = Vec::new();
     let mut behind_sessions: HashSet<String> = HashSet::new();
     let mut unwatched_sessions: HashSet<String> = HashSet::new();
@@ -185,6 +194,9 @@ pub fn collect_behind(state: &Json, discovered: &HashSet<String>, live_sessions:
             let family = fs.get_string("family").unwrap_or_default();
             let sid = fs.get_string("sessionId").unwrap_or_default();
             if Store::is_deleted_session(state, &family, &sid) {
+                continue;
+            }
+            if is_held_by_other_account(state, user_id, &family, &sid) {
                 continue;
             }
             let session_key = format!("{}:{}", family, sid);
@@ -221,8 +233,9 @@ fn attributed_text(fs: Option<&Json>) -> String {
 }
 
 /// `computeSyncReport`: UNWINDOWED discovery, election, the settings filter
-/// with its reasons, the gaps, the child-lane counts and the ledger.
-pub fn compute_sync_report(store: &Store, roots_override: Option<&ResolvedRoots>) -> Result<SyncReport, String> {
+/// with its reasons, the gaps, the child-lane counts and the ledger, for the
+/// device connected as `user_id`.
+pub fn compute_sync_report(store: &Store, roots_override: Option<&ResolvedRoots>, user_id: Option<&str>) -> Result<SyncReport, String> {
     let settings = read_settings();
     let resolved;
     let roots = match roots_override {
@@ -235,12 +248,12 @@ pub fn compute_sync_report(store: &Store, roots_override: Option<&ResolvedRoots>
     let now = now_ms();
     let mut all = discover_claude_files(&roots.claude, None, now);
     all.extend(discover_codex_files(&roots.codex, true, None, now));
-    Ok(store.read(|state| compute_sync_report_from(state, roots, all, &settings)))
+    Ok(store.read(|state| compute_sync_report_from(state, roots, all, &settings, user_id)))
 }
 
 /// `computeSyncReport(roots, injected)`: the report over files a caller has
 /// already discovered (the `hx ui` server's cached sweep) and a given state.
-pub fn compute_sync_report_from(state: &Json, roots: &ResolvedRoots, all: Vec<DiscoveredFile>, settings: &HxSettings) -> SyncReport {
+pub fn compute_sync_report_from(state: &Json, roots: &ResolvedRoots, all: Vec<DiscoveredFile>, settings: &HxSettings, user_id: Option<&str>) -> SyncReport {
     let org_names = read_org_names();
     let settings = settings.clone();
     let report = (|state: &Json| {
@@ -252,13 +265,36 @@ pub fn compute_sync_report_from(state: &Json, roots: &ResolvedRoots, all: Vec<Di
             }
         }
         let all_roots: Vec<DataRoot> = roots.claude.iter().chain(roots.codex.iter()).cloned().collect();
-        let (behind, unwatched) = collect_behind(state, &discovered, &live_sessions, &all_roots);
+        let (behind, unwatched) = collect_behind(state, &discovered, &live_sessions, &all_roots, user_id);
         let pre_filter = elect_uploaders(all.clone(), state, None);
-        let elected = filter_watched(pre_filter.clone(), state, &settings);
+        let elected = filter_watched(pre_filter.clone(), state, &settings, user_id);
         let kept: HashSet<&str> = elected.iter().map(|f| f.path.as_str()).collect();
+        // The sessions another account holds are counted apart, not as excluded.
+        let held_by_other = |f: &DiscoveredFile| -> bool {
+            match state.get("files").and_then(|m| m.get(&f.path)) {
+                Some(fs) => is_held_by_other_account(state, user_id, &fs.get_string("family").unwrap_or_default(), &fs.get_string("sessionId").unwrap_or_default()),
+                None => false,
+            }
+        };
+        let other_account: Vec<Json> = pre_filter
+            .iter()
+            .filter(|f| !kept.contains(f.path.as_str()) && held_by_other(*f))
+            .map(|f| {
+                let fs = state.get("files").and_then(|m| m.get(&f.path));
+                let family = fs.and_then(|x| x.get_string("family")).unwrap_or_default();
+                let sid = fs.and_then(|x| x.get_string("sessionId")).unwrap_or_default();
+                let since = other_account_sessions(state, user_id).and_then(|m| m.get(&session_key(&family, &sid))).cloned().unwrap_or(Json::Null);
+                obj(vec![
+                    ("path", Json::str(&f.path)),
+                    ("family", Json::str(&family)),
+                    ("sessionId", Json::str(&sid)),
+                    ("sinceMs", since),
+                ])
+            })
+            .collect();
         let excluded: Vec<Json> = pre_filter
             .iter()
-            .filter(|f| !kept.contains(f.path.as_str()))
+            .filter(|f| !kept.contains(f.path.as_str()) && !held_by_other(*f))
             .map(|f| {
                 let fs = state.get("files").and_then(|m| m.get(&f.path));
                 let family = fs.and_then(|x| x.get_string("family"));
@@ -344,6 +380,7 @@ pub fn compute_sync_report_from(state: &Json, roots: &ResolvedRoots, all: Vec<Di
             skipped,
             ledger,
             excluded,
+            other_account,
             undiscovered_file_gone: file_gone,
             undiscovered_on_disk: on_disk_undiscovered,
             child_lanes: child,
@@ -364,5 +401,64 @@ pub fn owed_summary(fs: &Json, size: u64) -> String {
         "no destinations recorded".to_string()
     } else {
         owed.join(", ")
+    }
+}
+
+#[cfg(test)]
+mod other_account_tests {
+    use super::*;
+
+    fn file(path: &str, size: u64) -> DiscoveredFile {
+        DiscoveredFile { path: path.to_string(), size, mtime_ms: 0.0, source: "claude", root_dir: "/r".to_string() }
+    }
+
+    /// `a` is delivered; `b` owes every byte, and another account holds it,
+    /// as the account `u-1` was told.
+    fn state() -> Json {
+        Json::parse(
+            r#"{"files":{
+                "/a.jsonl":{"path":"/a.jsonl","family":"claude-cli","sessionId":"a","offsets":{"letai":100},"lastKnownSize":100},
+                "/b.jsonl":{"path":"/b.jsonl","family":"claude-cli","sessionId":"b","offsets":{"letai":0},"lastKnownSize":100}
+            },
+            "otherAccount":{"userId":"u-1","sessions":{"claude-cli:b":5}}}"#,
+        )
+        .unwrap()
+    }
+
+    fn paths(files: Vec<DiscoveredFile>) -> Vec<String> {
+        files.into_iter().map(|f| f.path).collect()
+    }
+
+    #[test]
+    fn a_session_another_account_holds_leaves_the_pass_of_the_account_that_was_told() {
+        let settings = HxSettings::default();
+        assert_eq!(paths(filter_watched(vec![file("/a.jsonl", 100), file("/b.jsonl", 100)], &state(), &settings, Some("u-1"))), vec!["/a.jsonl"]);
+        assert_eq!(paths(filter_watched(vec![file("/a.jsonl", 100), file("/b.jsonl", 100)], &state(), &settings, Some("u-2"))), vec!["/a.jsonl", "/b.jsonl"]);
+    }
+
+    #[test]
+    fn the_report_counts_them_apart_and_out_of_the_sync() {
+        let all = vec![file("/a.jsonl", 100), file("/b.jsonl", 100)];
+        let report = compute_sync_report_from(&state(), &ResolvedRoots::default(), all, &HxSettings::default(), Some("u-1"));
+        assert_eq!((report.snapshot_total, report.snapshot_done), (1, 1));
+        assert_eq!(report.ledger.percent, 100.0);
+        assert_eq!(report.other_account.len(), 1);
+        assert_eq!(report.other_account[0].get_string("sessionId").as_deref(), Some("b"));
+        assert_eq!(report.other_account[0].get_f64("sinceMs"), Some(5.0));
+        assert!(report.excluded.is_empty(), "they are not excluded by settings");
+        let all = vec![file("/a.jsonl", 100), file("/b.jsonl", 100)];
+        let other = compute_sync_report_from(&state(), &ResolvedRoots::default(), all, &HxSettings::default(), Some("u-2"));
+        assert_eq!((other.snapshot_total, other.snapshot_done), (2, 1), "connected as another account, b is owed again");
+        assert!(other.other_account.is_empty());
+    }
+
+    #[test]
+    fn a_session_another_account_holds_is_no_gap_once_its_file_is_gone() {
+        let none: HashSet<String> = HashSet::new();
+        let (behind, unwatched) = collect_behind(&state(), &none, &none, &[], Some("u-1"));
+        assert!(behind.is_empty());
+        assert_eq!(unwatched, 0, "a is delivered and b stays with the other account");
+        let (_, unwatched) = collect_behind(&state(), &none, &none, &[], Some("u-2"));
+        assert_eq!(unwatched, 1, "for another account b still owes its bytes");
     }
 }

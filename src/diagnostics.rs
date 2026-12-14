@@ -48,6 +48,10 @@ pub struct SyncReport {
     pub ledger: SyncLedger,
     /// `{path, family, sessionId, repoSlug, cwd, attributed, reason}` per excluded session.
     pub excluded: Vec<Json>,
+    /// `{path, family, sessionId, sinceMs}` per session another account of
+    /// this device holds: out of the sync counts, never asked for again while
+    /// the device is connected as this account.
+    pub other_account: Vec<Json>,
     pub undiscovered_file_gone: u64,
     pub undiscovered_on_disk: u64,
     pub child_lanes: ChildLanes,
@@ -279,6 +283,7 @@ pub fn build_sync_doctor_report(report: &SyncReport, gateway_base_url: &str, now
         ("roots", Json::Arr(roots_json)),
         ("unwatchedSessions", Json::num(report.unwatched as f64)),
         ("excluded", Json::Arr(report.excluded.clone())),
+        ("otherAccount", Json::Arr(report.other_account.clone())),
         (
             "undiscovered",
             obj(vec![
@@ -611,6 +616,20 @@ pub fn format_sync_doctor_text(doc: &Json) -> String {
             lines.push(format!("  …and {} more (see --json)", excluded.len() - MAX_LISTED_SESSIONS));
         }
     }
+    let other_account = doc.get("otherAccount").and_then(|e| e.as_arr()).cloned().unwrap_or_default();
+    if !other_account.is_empty() {
+        let n = other_account.len();
+        lines.push(String::new());
+        lines.push(format!("ANOTHER ACCOUNT HOLDS — {} session{} this device sent while connected as another account", n, if n == 1 { "" } else { "s" }));
+        for e in other_account.iter().take(MAX_LISTED_SESSIONS) {
+            lines.push(format!("  {}:{}", e.get_string("family").unwrap_or_default(), e.get_string("sessionId").unwrap_or_default()));
+        }
+        if n > MAX_LISTED_SESSIONS {
+            lines.push(format!("  …and {} more (see --json)", n - MAX_LISTED_SESSIONS));
+        }
+        lines.push("  They stay with that account: this account does not send them, and the sync above does not count them.".to_string());
+        lines.push(format!("  To send them again, connect this device as that account. `{} retry --all` asks the gateway again.", crate::bin_name()));
+    }
     let undiscovered = doc.get("undiscovered").cloned().unwrap_or_else(Json::obj);
     let on_disk = undiscovered.get_f64("onDiskButUndiscovered").unwrap_or(0.0);
     if on_disk > 0.0 {
@@ -670,4 +689,22 @@ pub fn format_sync_doctor_text(doc: &Json) -> String {
         lines.push("Result: healthy — 100% uploaded".to_string());
     }
     lines.join("\n")
+}
+
+#[cfg(test)]
+mod other_account_tests {
+    use super::*;
+
+    #[test]
+    fn the_detailed_report_lists_the_sessions_another_account_holds() {
+        let doc = obj(vec![
+            ("ledger", Json::obj()),
+            ("otherAccount", Json::Arr(vec![obj(vec![("family", Json::str("claude-cli")), ("sessionId", Json::str("s1"))])])),
+        ]);
+        let text = format_sync_doctor_text(&doc);
+        assert!(text.contains("ANOTHER ACCOUNT HOLDS — 1 session this device sent while connected as another account"), "{}", text);
+        assert!(text.contains("\n  claude-cli:s1\n"), "{}", text);
+        assert!(text.contains("retry --all"), "{}", text);
+        assert!(!format_sync_doctor_text(&obj(vec![("ledger", Json::obj())])).contains("ANOTHER ACCOUNT"));
+    }
 }
