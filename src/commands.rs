@@ -324,7 +324,7 @@ pub fn cmd_status(name: &str, args: &[String]) -> Result<i32, String> {
     let daemon_down = ops.manager_name != "none" && !daemon_state.as_ref().map(|d| d.pid.map(|p| p != 0).unwrap_or(false)).unwrap_or(false);
     rows.push(row("Watching", format!("{}{}", format_roots_row(&watch_roots), if roots_from == "daemon" && daemon_down { " (last known — daemon stopped)" } else { "" })));
 
-    let report = compute_sync_report(&store, Some(&watch_roots)).ok();
+    let report = compute_sync_report(&store, Some(&watch_roots), cfg.user_id.as_deref()).ok();
     let probe = probe_connection(&cfg);
     let archive = if probe.up { gw.fetch_device_inventory() } else { None };
     if !probe.up {
@@ -366,6 +366,10 @@ pub fn cmd_status(name: &str, args: &[String]) -> Result<i32, String> {
         }
     }
     if let Some(r) = &report {
+        let held = r.other_account.len() as u64;
+        if held > 0 {
+            rows.push(row("Other account", format!("{} · another account this device was connected as holds them; not counted in Sync", sessions(held))));
+        }
         if r.unwatched > 0 {
             rows.push(row("Unwatched", format!("{} partially-synced session{} under locations no longer watched", r.unwatched, if r.unwatched == 1 { "" } else { "s" })));
         }
@@ -420,7 +424,7 @@ pub fn cmd_sync_detail(name: &str, json: bool) -> Result<i32, String> {
     let settings = read_settings();
     let store = Store::load("main");
     let (roots, _) = effective_roots_for_cli(&store, &settings);
-    let report = compute_sync_report(&store, Some(&roots))?;
+    let report = compute_sync_report(&store, Some(&roots), cfg.user_id.as_deref())?;
     let doctor = build_sync_doctor_report(&report, &cfg.gateway_base_url, now_ms(), Some(&roots));
     if json {
         say(&doctor.json.stringify_pretty());
@@ -510,14 +514,15 @@ pub fn cmd_retry(name: &str, args: &[String]) -> Result<i32, String> {
     if !all && !has_flag(args, "blocked") {
         say(&format!("usage: {} retry --blocked | --all", name));
         say("  --blocked  release sessions held by an offline Fortress");
-        say("  --all      also clear every retry backoff (after a fixed incident)");
+        say("  --all      also clear every retry backoff (after a fixed incident), and ask again");
+        say("             about the sessions another account of this device holds");
         return Ok(64);
     }
     let cfg = ensure_config(name);
     let settings = read_settings();
     let store = Store::load("main");
     let (roots, _) = effective_roots_for_cli(&store, &settings);
-    let report = compute_sync_report(&store, Some(&roots))?;
+    let report = compute_sync_report(&store, Some(&roots), cfg.user_id.as_deref())?;
     if !all && report.skipped.is_empty() {
         say(&format!("No blocked sessions to retry. (`{} retry --all` clears every backoff.)", name));
         return Ok(0);

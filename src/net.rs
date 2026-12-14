@@ -132,6 +132,14 @@ impl HxHttpError {
     pub fn session_deleted(&self) -> bool {
         self.status == 410 && self.message.contains("session_deleted")
     }
+
+    /// 409 session_held_by_other_account: this device sent the session while
+    /// it was connected as another account, which keeps it. The account the
+    /// device is connected as now may not take it (append-url and
+    /// agent-append-url refuse it before any upload).
+    pub fn held_by_other_account(&self) -> bool {
+        self.status == 409 && self.message.contains("session_held_by_other_account")
+    }
 }
 
 /// What a gateway call can fail with: an HTTP status, or a transport failure
@@ -1802,6 +1810,30 @@ mod tests {
         let other = HxHttpError::new(500, answer("database is down"), None);
         assert!(other.server_unavailable());
         assert!(!other.vault_offline(), "any other 500 is still the gateway's");
+    }
+
+    #[test]
+    fn a_session_another_account_holds_is_refused_by_both_upload_doors() {
+        const HELD: &str = "{\"error\":\"session_held_by_other_account\"}";
+        let (base, seen) = scripted_gateway(vec![Reply::Answer(409, None, HELD), Reply::Answer(409, None, HELD)]);
+        let gw = Gateway { base_url: base, token: "t".to_string() };
+        let answers = [gw.request_append_url("claude-cli", "s1", 10, None), gw.request_agent_append_url("claude-cli", "s1", "a1", 10)];
+        for answer in answers {
+            match answer {
+                Err(NetError::Http(e)) => {
+                    assert_eq!(e.status, 409);
+                    assert!(e.held_by_other_account());
+                    assert!(!e.server_unavailable() && !e.vault_offline() && !e.session_deleted());
+                }
+                other => panic!("expected the refusal, got {:?}", other.map(|j| j.stringify())),
+            }
+        }
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].request_line, "POST /sessions/append-url HTTP/1.1");
+        assert_eq!(seen[1].request_line, "POST /sessions/agent-append-url HTTP/1.1");
+        let conflict = HxHttpError::new(409, "append-url failed: 409 {\"error\":\"conflict\"}".to_string(), None);
+        assert!(!conflict.held_by_other_account(), "only this refusal means another account");
     }
 
     #[test]

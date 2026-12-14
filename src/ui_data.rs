@@ -637,7 +637,8 @@ pub fn build_snapshot() -> Json {
     let unwindowed = cached_discovery(&roots, true);
     let mut all = freshen_sizes(&unwindowed.claude, &state);
     all.extend(freshen_sizes(&unwindowed.codex, &state));
-    let report = crate::report::compute_sync_report_from(&state, &roots, all, &settings);
+    let user_id = cfg.as_ref().and_then(|c| c.get_string("userId")).filter(|u| !u.is_empty());
+    let report = crate::report::compute_sync_report_from(&state, &roots, all, &settings, user_id.as_deref());
     let gateway = cfg.as_ref().and_then(|c| c.get_string("gatewayBaseUrl")).unwrap_or_default();
     let doctor = crate::diagnostics::build_sync_doctor_report(&report, &gateway, now_ms(), Some(&roots));
     let file_refs: Vec<&DiscoveredFile> = facts.iter().map(|f| &f.file).collect();

@@ -462,7 +462,8 @@ pub fn auto_start_daemon(args: &[String], token_refreshed: bool) {
         let settings = read_settings();
         let store = Store::load("main");
         let (roots, _) = effective_roots_for_cli(&store, &settings);
-        let snap = compute_sync_snapshot(&store, None, Some(&roots));
+        let user_id = read_config().and_then(|c| c.user_id);
+        let snap = compute_sync_snapshot(&store, None, Some(&roots), user_id.as_deref());
         let behind = !is_paused(&settings, crate::fsutil::now_ms()) && snap.done < snap.total;
         let remaining = snap.total.saturating_sub(snap.done);
         if token_refreshed || behind {

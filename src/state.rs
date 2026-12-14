@@ -40,6 +40,121 @@ pub fn dest_key(vault_org_id: Option<&str>) -> String {
     vault_org_id.map(|s| s.to_string()).unwrap_or_else(|| "letai".to_string())
 }
 
+// ── Sessions another account holds ──────────────────────────────────────────
+//
+// A device that was connected as one account and is connected as another now
+// may not send the first account's sessions as the second: the gateway
+// refuses the upload (409 `session_held_by_other_account` from append-url and
+// agent-append-url) and /sessions/verify answers `other_account`. Such a
+// session is marked here, for the account the device is connected as, and no
+// pass asks for it again while the device stays connected as that account.
+// The marks are dropped when the device is connected as another account, and
+// by `hx retry --all`; a verify answer other than `other_account` drops one.
+
+/// The state key of the marks: `{"userId": <the account told>, "sessions":
+/// {"<family>:<sessionId>": <ms marked>}}`.
+pub const OTHER_ACCOUNT: &str = "otherAccount";
+
+/// `family:sessionId`: the key a session has across its files.
+pub fn session_key(family: &str, session_id: &str) -> String {
+    format!("{}:{}", family, session_id)
+}
+
+/// The account a mark is kept for: the connection's `userId`, or "" for a
+/// connection saved before `hx connect` kept one.
+fn account_of(user_id: Option<&str>) -> &str {
+    user_id.unwrap_or("")
+}
+
+/// The sessions the gateway told the account `user_id` that another account
+/// of this device holds. None when there are none, or when the device was
+/// connected as another account when it was told.
+pub fn other_account_sessions<'a>(state: &'a Json, user_id: Option<&str>) -> Option<&'a OMap> {
+    let record = state.get(OTHER_ACCOUNT)?;
+    if record.get_string("userId").as_deref() != Some(account_of(user_id)) {
+        return None;
+    }
+    record.get("sessions").and_then(|s| s.as_obj()).filter(|m| !m.is_empty())
+}
+
+/// Did the gateway tell the account `user_id` that another account of this
+/// device holds this session?
+pub fn is_held_by_other_account(state: &Json, user_id: Option<&str>, family: &str, session_id: &str) -> bool {
+    other_account_sessions(state, user_id).map(|m| m.contains(&session_key(family, session_id))).unwrap_or(false)
+}
+
+/// Mark these sessions as held by another account, for the account `user_id`;
+/// marks kept for another account are dropped first. Returns how many marks
+/// are new.
+fn mark_other_account(state: &mut Json, user_id: Option<&str>, keys: &[String], now: f64) -> usize {
+    if keys.is_empty() {
+        return 0;
+    }
+    let account = account_of(user_id);
+    let current = state
+        .get(OTHER_ACCOUNT)
+        .map(|r| r.get_string("userId").as_deref() == Some(account) && r.get("sessions").and_then(|s| s.as_obj()).is_some())
+        .unwrap_or(false);
+    if !current {
+        state.set(OTHER_ACCOUNT, obj(vec![("userId", Json::str(account)), ("sessions", Json::obj())]));
+    }
+    let sessions = match state.as_obj_mut().and_then(|o| o.get_mut(OTHER_ACCOUNT)).and_then(|r| r.as_obj_mut()).and_then(|r| r.get_mut("sessions")).and_then(|s| s.as_obj_mut()) {
+        Some(s) => s,
+        None => return 0,
+    };
+    let mut added = 0;
+    for k in keys {
+        if !sessions.contains(k) {
+            sessions.set(k, Json::num(now));
+            added += 1;
+        }
+    }
+    added
+}
+
+/// Drop the marks of these sessions kept for the account `user_id`. Returns
+/// how many were dropped.
+fn unmark_other_account(state: &mut Json, user_id: Option<&str>, keys: &[String]) -> usize {
+    let account = account_of(user_id);
+    let record = match state.as_obj_mut().and_then(|o| o.get_mut(OTHER_ACCOUNT)) {
+        Some(r) => r,
+        None => return 0,
+    };
+    if record.get_string("userId").as_deref() != Some(account) {
+        return 0;
+    }
+    let sessions = match record.as_obj_mut().and_then(|r| r.get_mut("sessions")).and_then(|s| s.as_obj_mut()) {
+        Some(s) => s,
+        None => return 0,
+    };
+    let mut dropped = 0;
+    for k in keys {
+        if sessions.remove(k).is_some() {
+            dropped += 1;
+        }
+    }
+    dropped
+}
+
+/// Marks kept for an account other than `user_id`: the device was connected
+/// as another account since it was told.
+fn other_account_marks_are_stale(state: &Json, user_id: Option<&str>) -> bool {
+    match state.get(OTHER_ACCOUNT) {
+        Some(r) => r.get_string("userId").as_deref() != Some(account_of(user_id)),
+        None => false,
+    }
+}
+
+/// How many sessions the record marks, whoever it was kept for.
+fn other_account_mark_count(state: &Json) -> usize {
+    state.get(OTHER_ACCOUNT).and_then(|r| r.get("sessions")).and_then(|m| m.as_obj()).map(|m| m.len()).unwrap_or(0)
+}
+
+/// The journal line that sets the marks' record, or removes it (None).
+fn other_account_line(record: Option<Json>) -> Json {
+    obj(vec![("t", Json::str("otherAccount")), ("record", record.unwrap_or(Json::Null))])
+}
+
 // ── FileState helpers over the JSON entry ───────────────────────────────────
 
 pub fn fs_str(f: &Json, key: &str) -> Option<String> {
@@ -134,6 +249,7 @@ struct Inner {
     dirty_artifacts: BTreeSet<String>,
     dirty_chunk_caps: BTreeSet<String>,
     dirty_deleted: bool,
+    dirty_other_account: bool,
     journal_bytes: u64,
     last_checkpoint_ms: f64,
 }
@@ -146,6 +262,7 @@ impl Inner {
             || !self.dirty_artifacts.is_empty()
             || !self.dirty_chunk_caps.is_empty()
             || self.dirty_deleted
+            || self.dirty_other_account
     }
 
     fn clear_dirty(&mut self) {
@@ -155,6 +272,7 @@ impl Inner {
         self.dirty_artifacts.clear();
         self.dirty_chunk_caps.clear();
         self.dirty_deleted = false;
+        self.dirty_other_account = false;
     }
 }
 
@@ -166,6 +284,7 @@ enum Mark {
     Artifact(String),
     ChunkCap(String),
     DeletedSessions,
+    OtherAccount,
 }
 
 pub struct Store {
@@ -263,6 +382,14 @@ fn apply_journal_entry(state: &mut Json, e: &Json) -> bool {
                 _ => return false,
             };
             state.set("deletedSessions", map);
+            true
+        }
+        "otherAccount" => {
+            match e.get("record") {
+                Some(r) if r.as_obj().is_some() => state.set(OTHER_ACCOUNT, r.clone()),
+                Some(Json::Null) => state.remove(OTHER_ACCOUNT),
+                _ => return false,
+            }
             true
         }
         _ => false,
@@ -470,6 +597,7 @@ impl Store {
                 dirty_artifacts: BTreeSet::new(),
                 dirty_chunk_caps: BTreeSet::new(),
                 dirty_deleted: false,
+                dirty_other_account: false,
                 journal_bytes: journal_len,
                 last_checkpoint_ms: now_ms(),
             }),
@@ -641,6 +769,7 @@ impl Store {
                 inner.dirty_chunk_caps.insert(k);
             }
             Mark::DeletedSessions => inner.dirty_deleted = true,
+            Mark::OtherAccount => inner.dirty_other_account = true,
         }
     }
 
@@ -705,6 +834,7 @@ impl Store {
                             g.dirty_chunk_caps.remove(&k);
                         }
                     }
+                    Some("otherAccount") => g.dirty_other_account = false,
                     _ => g.dirty_deleted = false,
                 }
             }
@@ -771,6 +901,9 @@ impl Store {
             let map = g.state.get("deletedSessions").cloned().unwrap_or_else(Json::obj);
             out.push(obj(vec![("t", Json::str("deletedSessions")), ("map", map)]));
         }
+        if g.dirty_other_account {
+            out.push(other_account_line(g.state.get(OTHER_ACCOUNT).cloned()));
+        }
         out
     }
 
@@ -821,6 +954,7 @@ impl Store {
                                 g.dirty_chunk_caps.insert(k);
                             }
                         }
+                        Some("otherAccount") => g.dirty_other_account = true,
                         _ => g.dirty_deleted = true,
                     }
                 }
@@ -1107,40 +1241,18 @@ impl Store {
         Ok((files, sessions))
     }
 
-    /// `clearAllFailures`: every per-file backoff, hold or not, and every
-    /// destination failure run; returns (files, sessions).
+    /// `clearAllFailures`: every per-file backoff, hold or not, every
+    /// destination failure run, and every mark of a session another account
+    /// holds, so each of those sessions is asked for once more; returns
+    /// (files, sessions).
     pub fn clear_all_failures(&self) -> Result<(usize, usize), String> {
-        let (files, sessions) = self.mutate(|s| {
-            let mut sessions: BTreeSet<String> = BTreeSet::new();
-            let mut files = 0usize;
-            if let Some(map) = s.as_obj_mut().and_then(|o| o.get_mut("files")).and_then(|f| f.as_obj_mut()) {
-                for (_, f) in map.iter_mut() {
-                    if f.get("skipReason").is_none() && f.get("blocker").is_none() && f.get("consecutiveFailures").is_none() && f.get("nextAttemptAtMs").is_none() {
-                        continue;
-                    }
-                    files += 1;
-                    sessions.insert(format!("{}:{}", js_field(f, "family"), js_field(f, "sessionId")));
-                    f.remove("consecutiveFailures");
-                    f.remove("nextAttemptAtMs");
-                    f.remove("skipReason");
-                    f.remove("blocker");
-                }
-            }
-            if let Some(registry) = s.as_obj_mut().and_then(|o| o.get_mut("destinations")).and_then(|d| d.as_obj_mut()) {
-                for (_, r) in registry.iter_mut() {
-                    if r.get("consecutiveErrors").is_none() {
-                        continue;
-                    }
-                    r.remove("consecutiveErrors");
-                    r.remove("lastErrorCode");
-                    r.remove("lastErrorAtMs");
-                    r.remove("failingSinceMs");
-                }
-            }
-            (files, sessions.len())
-        });
+        let (files, sessions, had_marks) = self.mutate(clear_all_failures_in);
         if files > 0 {
             self.persist_or_mark(Mark::All)?;
+        }
+        if had_marks {
+            // Journaled as well, so no older journal line brings the marks back.
+            self.journal_through(vec![other_account_line(None)])?;
         }
         Ok((files, sessions))
     }
@@ -1295,6 +1407,53 @@ impl Store {
         map.iter().any(|(k, _)| k.ends_with(&suffix))
     }
 
+    /// Mark sessions the gateway said another account of this device holds
+    /// (a 409 `session_held_by_other_account`, or `other_account` from
+    /// /sessions/verify), for the account `user_id`: no pass asks for them
+    /// while the device is connected as it. Returns how many marks are new.
+    pub fn record_other_account(&self, user_id: Option<&str>, keys: &[String]) -> Result<usize, String> {
+        let known = self.read(|s| match other_account_sessions(s, user_id) {
+            Some(m) => keys.iter().all(|k| m.contains(k)),
+            None => keys.is_empty(),
+        });
+        if known {
+            return Ok(0);
+        }
+        let now = now_ms();
+        let added = self.mutate(|s| mark_other_account(s, user_id, keys, now));
+        self.persist_or_mark(Mark::OtherAccount)?;
+        Ok(added)
+    }
+
+    /// Drop the marks of sessions the gateway now judges the account
+    /// `user_id`'s to send. Returns how many were dropped.
+    pub fn forget_other_account(&self, user_id: Option<&str>, keys: &[String]) -> Result<usize, String> {
+        let any = self.read(|s| other_account_sessions(s, user_id).map(|m| keys.iter().any(|k| m.contains(k))).unwrap_or(false));
+        if !any {
+            return Ok(0);
+        }
+        let dropped = self.mutate(|s| unmark_other_account(s, user_id, keys));
+        self.persist_or_mark(Mark::OtherAccount)?;
+        Ok(dropped)
+    }
+
+    /// The device is connected as `user_id`: marks kept while it was connected
+    /// as another account are dropped, journaled at once. Returns how many.
+    /// With nothing to drop it only reads, so the state's generation, which a
+    /// quiet tick compares, does not move.
+    pub fn settle_other_account(&self, user_id: Option<&str>) -> Result<usize, String> {
+        if !self.read(|s| other_account_marks_are_stale(s, user_id)) {
+            return Ok(0);
+        }
+        let dropped = self.mutate(|s| {
+            let n = other_account_mark_count(s);
+            s.remove(OTHER_ACCOUNT);
+            n
+        });
+        self.journal_through(vec![other_account_line(None)])?;
+        Ok(dropped)
+    }
+
     pub fn get_chunk_cap(&self, key: &str) -> Option<f64> {
         self.read(|s| s.get("chunkCaps").and_then(|c| c.get_f64(key)))
     }
@@ -1333,10 +1492,141 @@ impl Store {
     }
 }
 
+/// `clearAllFailures` over the state: (files, sessions, whether marks of
+/// sessions another account holds were dropped).
+fn clear_all_failures_in(s: &mut Json) -> (usize, usize, bool) {
+    let mut sessions: BTreeSet<String> = BTreeSet::new();
+    let mut files = 0usize;
+    if let Some(map) = s.as_obj_mut().and_then(|o| o.get_mut("files")).and_then(|f| f.as_obj_mut()) {
+        for (_, f) in map.iter_mut() {
+            if f.get("skipReason").is_none() && f.get("blocker").is_none() && f.get("consecutiveFailures").is_none() && f.get("nextAttemptAtMs").is_none() {
+                continue;
+            }
+            files += 1;
+            sessions.insert(format!("{}:{}", js_field(f, "family"), js_field(f, "sessionId")));
+            f.remove("consecutiveFailures");
+            f.remove("nextAttemptAtMs");
+            f.remove("skipReason");
+            f.remove("blocker");
+        }
+    }
+    if let Some(registry) = s.as_obj_mut().and_then(|o| o.get_mut("destinations")).and_then(|d| d.as_obj_mut()) {
+        for (_, r) in registry.iter_mut() {
+            if r.get("consecutiveErrors").is_none() {
+                continue;
+            }
+            r.remove("consecutiveErrors");
+            r.remove("lastErrorCode");
+            r.remove("lastErrorAtMs");
+            r.remove("failingSinceMs");
+        }
+    }
+    let marked: Vec<String> = s.get(OTHER_ACCOUNT).and_then(|r| r.get("sessions")).and_then(|m| m.as_obj()).map(|m| m.keys()).unwrap_or_default();
+    let had_marks = s.get(OTHER_ACCOUNT).is_some();
+    if had_marks {
+        s.remove(OTHER_ACCOUNT);
+    }
+    for k in marked {
+        sessions.insert(k);
+    }
+    (files, sessions.len(), had_marks)
+}
+
 /// `String(entry[key])` for the `family:sessionId` keys the clears count.
 fn js_field(f: &Json, key: &str) -> String {
     match f.get(key) {
         Some(v) => crate::js::lossy(&v.to_js_string()),
         None => "undefined".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod other_account_tests {
+    use super::*;
+
+    fn state() -> Json {
+        Json::parse(r#"{"files":{}}"#).unwrap()
+    }
+
+    fn keys(list: &[&str]) -> Vec<String> {
+        list.iter().map(|k| k.to_string()).collect()
+    }
+
+    #[test]
+    fn a_mark_counts_for_the_account_that_was_told_and_no_other() {
+        let mut s = state();
+        assert_eq!(mark_other_account(&mut s, Some("u-1"), &keys(&["claude-cli:s1"]), 5.0), 1);
+        assert!(is_held_by_other_account(&s, Some("u-1"), "claude-cli", "s1"));
+        assert!(!is_held_by_other_account(&s, Some("u-1"), "codex-cli", "s1"), "a mark names the family too");
+        assert!(!is_held_by_other_account(&s, Some("u-2"), "claude-cli", "s1"));
+        assert!(!is_held_by_other_account(&s, None, "claude-cli", "s1"));
+        assert_eq!(mark_other_account(&mut s, Some("u-1"), &keys(&["claude-cli:s1", "claude-cli:s2"]), 6.0), 1, "only the new mark counts");
+        assert_eq!(other_account_sessions(&s, Some("u-1")).map(|m| m.len()), Some(2));
+    }
+
+    #[test]
+    fn a_mark_for_another_account_replaces_the_old_accounts_marks() {
+        let mut s = state();
+        mark_other_account(&mut s, Some("u-1"), &keys(&["claude-cli:s1"]), 5.0);
+        assert_eq!(mark_other_account(&mut s, Some("u-2"), &keys(&["claude-cli:s2"]), 6.0), 1);
+        assert!(other_account_sessions(&s, Some("u-1")).is_none());
+        assert!(is_held_by_other_account(&s, Some("u-2"), "claude-cli", "s2"));
+        assert!(!is_held_by_other_account(&s, Some("u-2"), "claude-cli", "s1"));
+    }
+
+    #[test]
+    fn unmarking_drops_only_the_named_sessions_of_the_same_account() {
+        let mut s = state();
+        mark_other_account(&mut s, Some("u-1"), &keys(&["claude-cli:s1", "claude-cli:s2"]), 5.0);
+        assert_eq!(unmark_other_account(&mut s, Some("u-2"), &keys(&["claude-cli:s1"])), 0);
+        assert_eq!(unmark_other_account(&mut s, Some("u-1"), &keys(&["claude-cli:s1", "claude-cli:s9"])), 1);
+        assert!(!is_held_by_other_account(&s, Some("u-1"), "claude-cli", "s1"));
+        assert!(is_held_by_other_account(&s, Some("u-1"), "claude-cli", "s2"));
+    }
+
+    #[test]
+    fn marks_kept_while_connected_as_another_account_are_stale() {
+        let mut s = state();
+        assert!(!other_account_marks_are_stale(&s, Some("u-1")), "no marks, nothing stale");
+        mark_other_account(&mut s, Some("u-1"), &keys(&["claude-cli:s1"]), 5.0);
+        assert!(!other_account_marks_are_stale(&s, Some("u-1")));
+        assert!(other_account_marks_are_stale(&s, Some("u-2")));
+        assert!(other_account_marks_are_stale(&s, None));
+        assert_eq!(other_account_mark_count(&s), 1);
+    }
+
+    #[test]
+    fn a_connection_saved_without_its_account_keeps_its_own_marks() {
+        let mut s = state();
+        mark_other_account(&mut s, None, &keys(&["claude-cli:s1"]), 5.0);
+        assert!(is_held_by_other_account(&s, None, "claude-cli", "s1"));
+        assert!(!other_account_marks_are_stale(&s, None));
+        assert!(other_account_marks_are_stale(&s, Some("u-1")), "connected as an account since");
+    }
+
+    #[test]
+    fn the_journal_replays_the_marks_and_their_removal() {
+        let mut marked = state();
+        mark_other_account(&mut marked, Some("u-1"), &keys(&["claude-cli:s1"]), 5.0);
+        let line = Json::parse(&other_account_line(marked.get(OTHER_ACCOUNT).cloned()).stringify()).unwrap();
+        let mut replayed = state();
+        assert!(apply_journal_entry(&mut replayed, &line));
+        assert!(is_held_by_other_account(&replayed, Some("u-1"), "claude-cli", "s1"));
+        let removal = Json::parse(&other_account_line(None).stringify()).unwrap();
+        assert!(apply_journal_entry(&mut replayed, &removal));
+        assert!(replayed.get(OTHER_ACCOUNT).is_none());
+        let malformed = Json::parse(r#"{"t":"otherAccount","record":"u-1"}"#).unwrap();
+        assert!(!apply_journal_entry(&mut replayed, &malformed));
+        assert!(replayed.get(OTHER_ACCOUNT).is_none());
+    }
+
+    #[test]
+    fn retry_all_asks_again_for_every_marked_session() {
+        let mut s = Json::parse(r#"{"files":{"/a.jsonl":{"family":"claude-cli","sessionId":"a","consecutiveFailures":2,"nextAttemptAtMs":9}}}"#).unwrap();
+        mark_other_account(&mut s, Some("u-1"), &keys(&["claude-cli:a", "claude-cli:b"]), 5.0);
+        assert_eq!(clear_all_failures_in(&mut s), (1, 2, true));
+        assert!(s.get(OTHER_ACCOUNT).is_none());
+        assert!(s.get("files").and_then(|f| f.get("/a.jsonl")).and_then(|f| f.get("consecutiveFailures")).is_none());
+        assert_eq!(clear_all_failures_in(&mut s), (0, 0, false));
     }
 }
